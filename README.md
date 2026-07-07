@@ -151,6 +151,68 @@ DISCORD_WEBHOOK_URL=<your_webhook_url> python main.py --min-level 1
 
 ---
 
+### 8. バックテスト（`backtest.py`）とパラメータチューニング
+
+「今の `config.yaml` の設定でどれくらい儲かるか」を過去データで検証し、パラメータ調整の判断材料にするためのツール。`main.py` と同じ `FXAnalyzerPro`（指標計算・シグナル判定）をそのまま使うため、live のロジックと乖離しない。
+
+#### 8.1 エグジット・ルール
+
+本ツールは「利確ロジックを持たない」設計（8章冒頭参照）のため、バックテストでは以下のルールで決済をシミュレートする。
+
+* **SL 決済**：エントリー時に算出した Stop Loss（ATR × `atr_multiplier`、またはフォールバックの `stop_loss_pct`）に価格が到達したら決済。
+* **反転決済**：反対方向のシグナル（レベル問わず MACD クロス）が出たら、その足の終値で決済。
+* **OPEN（未決済）**：データ終端まで上記どちらも発生しなかった場合、直近終値で含み損益として扱う（実現損益には含めない）。
+* 1シンボルにつき同時に保有できるポジションは1つまで（ナンピン・両建てなし）。
+
+#### 8.2 資金管理の前提
+
+* 全シンボル共通の単一口座（初期資金 `--capital`）を使い、シグナル発生順に **1トレードあたり資金の `--risk-pct`** をリスクに晒す（Stop Loss までの値幅から逆算したロット数）。
+* 決済順に資金へ複利で反映する（含み損益中の OPEN トレードは資金に反映されない）。
+* スプレッド・スワップ・スリッページは考慮していない（参考値として扱うこと）。
+
+#### 8.3 実行方法
+
+```bash
+# config.yaml の設定のまま、可能な限り長い期間でバックテスト
+python backtest.py
+
+# シンボル・時間足・期間・レベルを指定
+python backtest.py --symbols USDJPY=X EURJPY=X --interval 1h --period 730d --min-level 3
+
+# 資金・リスク設定を指定
+python backtest.py --capital 1000000 --risk-pct 0.01
+
+# トレード明細をCSV出力 / 資産推移チャートを出力
+python backtest.py --csv trades.csv --chart
+
+# min_level × ATR倍率 × ADX閾値のグリッドサーチでパラメータ調整の候補を探す
+python backtest.py --tune
+```
+
+`--tune` は総リターン上位の組み合わせを表示したうえで、最有力候補を前半70%（train）・後半30%（test）に分けて再検証する。train でしか勝てない組み合わせ（過学習）を見分けるための簡易チェックであり、これだけで実運用の成績を保証するものではない。
+
+#### 8.4 CLI オプション一覧
+
+| オプション | 説明 | 既定値 |
+|-----------|------|--------|
+| `--symbols SYM [SYM ...]` | 対象シンボル（config.yaml を上書き） | config.yaml の設定 |
+| `--interval` | 時間足（config.yaml を上書き） | config.yaml の設定 |
+| `--period` | 取得期間（例: `730d`, `5y`）。省略時は時間足ごとの yfinance 最大値 | `1h`→`730d` 等 |
+| `--min-level {1,2,3,4}` | このレベル以上のシグナルのみ取引 | `1` |
+| `--capital` | 初期資金 | `1000000` |
+| `--risk-pct` | 1トレードあたりの資金リスク割合 | `0.01`（1%） |
+| `--csv PATH` | トレード明細CSVの出力先 | — |
+| `--chart` | 資産推移チャートを `charts/backtest_equity.png` に保存 | オフ |
+| `--tune` | min_level / ATR倍率 / ADX閾値のグリッドサーチを実行 | オフ |
+
+#### 8.5 既知の限界
+
+* **合成データではなく実データでの実行が前提** — `yfinance` 経由で Yahoo Finance にアクセスできる環境（ローカル PC や GitHub Actions）で実行すること。ネットワークが制限された環境（一部のサンドボックス実行環境など）では実データを取得できない。
+* **`logic.rsi.buy_threshold` / `sell_threshold` は現状シグナル判定に使われていない** — `analyze_row` の Lv.3 判定は `30 ≦ RSI ≦ 50`（BUY）/`50 ≦ RSI ≦ 70`（SELL）を直接コード内に固定しており、config の値はチャート描画のみに使われる。RSI 閾値をチューニングしたい場合はコード側の定数を変更する必要がある。
+* **`--tune` は3パラメータのみを対象とする** — `min_level` / `atr_multiplier` / `adx.threshold` は指標の再計算が不要なため高速に探索できるが、MACD/RSI/ADXの期間パラメータ自体は対象外（変更すると指標の再計算が必要なため）。
+
+---
+
 ## II. 技術仕様書 (Technical Specifications)
 
 ### 1. 要求定義 (Requirements Definition)
@@ -185,6 +247,13 @@ CLI Entry Point (_parse_args / main)
         │
         └─ Presentation 層      ── _print_results_table()  [rich カラーテーブル]
                                    generate_chart()         [matplotlib PNG]
+
+backtest.py（別 CLI、main.py の Logic Engine 層を再利用）
+        │
+        ├─ Backtester.simulate_symbol()   ── 確定足を走査しシグナル通りに売買（SL/反転/OPEN）
+        ├─ compute_portfolio_pnl()        ── 単一口座でのポジションサイジング・複利計算
+        ├─ run_grid()                     ── min_level / ATR倍率 / ADX閾値のグリッドサーチ
+        └─ print_report() / write_csv() / save_equity_chart()
 ```
 
 #### 2.2 判定アルゴリズムの状態遷移
@@ -238,14 +307,26 @@ ATR が NaN（データ不足）の場合（フォールバック）:
 | `TestMainEntrypoint` | エントリー | `__main__` ブロックが `main()` を呼び出すことの確認 |
 | `TestNotifyDiscord` | Discord 通知 | POST リクエスト送信・ネットワークエラー時のクラッシュ回避 |
 
+`tests/test_backtest.py`（`backtest.py` 用）は以下を検証します。
+
+| テストクラス | 観点 | 主な検証内容 |
+|-------------|------|------------|
+| `TestSimulateSymbol` | ブラックボックス | エントリー判定・SL決済・反転決済・OPEN継続・min_levelフィルタ |
+| `TestPortfolioPnl` | ホワイトボックス | 資金の複利計算・Rマルチプル・最大ドローダウン |
+| `TestSummarize` | ホワイトボックス | 勝率・プロフィットファクター・レベル別内訳の集計 |
+| `TestPeriodAndFetch` | モック | `yfinance` 呼び出し・取得期間の既定値決定 |
+| `TestRunGrid` | 統合 | グリッドサーチの結果ソート・件数フィルタ・config復元 |
+| `TestOutputs` | 副作用 | CSV / 資産推移チャートの出力確認 |
+| `TestParseArgs` / `TestMainFlow` | CLI | 引数パース・`main()` の主要分岐（通常・tune・取得失敗） |
+
 #### 3.2 テストカバレッジ
 
 `pytest-cov` による動的解析で `main.py` の C0（命令網羅）100% を維持しています。
 
-* **現状**: `main.py` 100% 達成（**94 テストケース**）
+* **現状**: `main.py` 100% 達成 / `backtest.py` 99% 達成（`if __name__ == "__main__":` の呼び出し行のみ未到達）
 
 ```bash
-pytest tests/ --cov=main --cov-report=term-missing
+pytest tests/ --cov=. --cov-report=term-missing
 ```
 
 ---

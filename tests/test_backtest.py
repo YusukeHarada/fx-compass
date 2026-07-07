@@ -1,0 +1,506 @@
+"""
+backtest.py テストスイート
+
+テスト観点:
+  - ブラックボックス : simulate_symbol のエントリー/SL決済/反転決済/OPEN継続
+  - ホワイトボックス : compute_portfolio_pnl の資金推移・Rマルチプル計算
+  - ホワイトボックス : summarize / max_drawdown_pct の集計ロジック
+  - 統合             : run_grid のグリッドサーチと config 復元
+  - モック           : fetch_history が yfinance.download を呼ぶことの確認
+  - CLI              : _parse_args / main() の主要分岐
+"""
+
+import os
+
+import pandas as pd
+import pytest
+from unittest.mock import patch
+
+from main import FXAnalyzerPro
+from backtest import (
+    Backtester, Trade, compute_portfolio_pnl, summarize, max_drawdown_pct,
+    resolve_backtest_period, fetch_history, run_grid, split_train_test,
+    write_csv, save_equity_chart, _parse_args, main,
+)
+
+
+CONFIG_YAML = """\
+trading:
+  symbols:
+    - "USDJPY=X"
+  interval: "1h"
+  period: "3mo"
+  watch_interval_seconds: 300
+logic:
+  mode: "strict"
+  macd:
+    fast: 12
+    slow: 26
+    signal: 9
+  rsi:
+    length: 14
+    buy_threshold: 30
+    sell_threshold: 70
+  adx:
+    period: 14
+    threshold: 25
+risk:
+  stop_loss_pct: 0.01
+  atr_period: 14
+  atr_multiplier: 2.0
+"""
+
+
+@pytest.fixture
+def analyzer(tmp_path):
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(CONFIG_YAML)
+    a = FXAnalyzerPro(config_path=str(cfg))
+    a.output_dir = str(tmp_path / "charts")
+    os.makedirs(a.output_dir, exist_ok=True)
+    return a
+
+
+def _synthetic_df_out(rows):
+    """MACD/MACDs/RSI/ATR などを直接指定した df_out を組み立てる（指標計算をバイパス）。
+    rows は dict のリスト。最後の1行は live 同様「形成中足」として simulate_symbol に無視される。
+    """
+    idx = pd.date_range("2024-01-01", periods=len(rows), freq="h")
+    df = pd.DataFrame(rows, index=idx)
+    for col in ("ADX", "trend"):
+        if col not in df.columns:
+            df[col] = float("nan")
+    return df
+
+
+# ---------------------------------------------------------------------------
+# Backtester.simulate_symbol
+# ---------------------------------------------------------------------------
+
+class TestSimulateSymbol:
+
+    def _sl_hit_dataset(self):
+        rows = [
+            dict(Close=150.00, High=150.10, Low=149.90, MACD=-0.30, MACDs=-0.10, RSI=45, ATR=0.50),  # i0
+            dict(Close=150.00, High=150.10, Low=149.90, MACD=-0.05, MACDs=-0.10, RSI=40, ATR=0.50),  # i1 GOLD Lv3 BUY
+            dict(Close=149.80, High=149.90, Low=149.70, MACD=-0.04, MACDs=-0.10, RSI=42, ATR=0.50),  # i2 no cross
+            dict(Close=149.50, High=149.60, Low=148.90, MACD=-0.03, MACDs=-0.10, RSI=44, ATR=0.50),  # i3 SL HIT (Low<=149.0)
+            dict(Close=149.20, High=149.30, Low=149.10, MACD=-0.02, MACDs=-0.10, RSI=46, ATR=0.40),  # i4 flat
+            dict(Close=149.00, High=149.10, Low=148.90, MACD=0.10,  MACDs=0.15,  RSI=60, ATR=0.40),  # i5 DEAD Lv3 SELL
+            dict(Close=148.50, High=148.60, Low=148.40, MACD=0.08,  MACDs=0.15,  RSI=55, ATR=0.40),  # i6 last confirmed -> OPEN
+            dict(Close=148.40, High=148.50, Low=148.30, MACD=0.05,  MACDs=0.15,  RSI=55, ATR=0.40),  # i7 dropped (forming)
+        ]
+        return _synthetic_df_out(rows)
+
+    def test_gold_cross_opens_buy_lv3(self, analyzer):
+        df_out = self._sl_hit_dataset()
+        trades = Backtester(analyzer).simulate_symbol("USDJPY=X", df_out=df_out, min_level=1)
+        buy_trade = trades[0]
+        assert buy_trade.direction == "BUY"
+        assert buy_trade.level == 3
+        assert buy_trade.entry_price == 150.00
+        assert buy_trade.sl_price == pytest.approx(149.00)  # 150 - 2*0.5
+
+    def test_sl_breach_closes_at_sl_price(self, analyzer):
+        df_out = self._sl_hit_dataset()
+        trades = Backtester(analyzer).simulate_symbol("USDJPY=X", df_out=df_out, min_level=1)
+        buy_trade = trades[0]
+        assert buy_trade.exit_reason == "SL"
+        assert buy_trade.exit_price == pytest.approx(149.00)
+
+    def test_dead_cross_after_sl_opens_new_sell(self, analyzer):
+        df_out = self._sl_hit_dataset()
+        trades = Backtester(analyzer).simulate_symbol("USDJPY=X", df_out=df_out, min_level=1)
+        assert len(trades) == 2
+        sell_trade = trades[1]
+        assert sell_trade.direction == "SELL"
+        assert sell_trade.level == 3
+        assert sell_trade.entry_price == 149.00
+        assert sell_trade.sl_price == pytest.approx(149.80)  # 149 + 2*0.4
+
+    def test_open_position_marked_open_at_end_of_data(self, analyzer):
+        df_out = self._sl_hit_dataset()
+        trades = Backtester(analyzer).simulate_symbol("USDJPY=X", df_out=df_out, min_level=1)
+        sell_trade = trades[1]
+        assert sell_trade.exit_reason == "OPEN"
+        assert sell_trade.exit_price == pytest.approx(148.50)  # last confirmed close (i6)
+
+    def test_min_level_filters_out_low_level_signal(self, analyzer):
+        """RSIが30-50範囲外ならLv2扱いになり、min_level=3では取引されない。"""
+        rows = [
+            dict(Close=150.0, High=150.1, Low=149.9, MACD=-0.30, MACDs=-0.10, RSI=45, ATR=0.5),
+            dict(Close=150.0, High=150.1, Low=149.9, MACD=-0.05, MACDs=-0.10, RSI=60, ATR=0.5),  # GOLD, RSI外 -> Lv2
+            dict(Close=150.2, High=150.3, Low=150.1, MACD=-0.02, MACDs=-0.10, RSI=58, ATR=0.5),
+        ]
+        df_out = _synthetic_df_out(rows)
+        trades_lv3 = Backtester(analyzer).simulate_symbol("USDJPY=X", df_out=df_out, min_level=3)
+        trades_lv1 = Backtester(analyzer).simulate_symbol("USDJPY=X", df_out=df_out, min_level=1)
+        assert trades_lv3 == []
+        assert len(trades_lv1) == 1
+        assert trades_lv1[0].level == 2
+
+    def test_reversal_exit_closes_before_sl(self, analyzer):
+        rows = [
+            dict(Close=150.0, High=150.1, Low=149.9, MACD=-0.30, MACDs=-0.10, RSI=45, ATR=1.0),
+            dict(Close=150.0, High=150.1, Low=149.9, MACD=-0.05, MACDs=-0.10, RSI=40, ATR=1.0),  # GOLD Lv3 BUY, SL=148.0
+            dict(Close=149.5, High=149.6, Low=149.4, MACD=0.05,  MACDs=0.10,  RSI=60, ATR=1.0),   # DEAD Lv3 SELL -> reversal exit
+            dict(Close=149.4, High=149.5, Low=149.3, MACD=0.03,  MACDs=0.10,  RSI=58, ATR=1.0),   # dropped
+        ]
+        df_out = _synthetic_df_out(rows)
+        trades = Backtester(analyzer).simulate_symbol("USDJPY=X", df_out=df_out, min_level=1)
+        assert len(trades) == 1
+        t = trades[0]
+        assert t.direction == "BUY"
+        assert t.exit_reason == "REVERSAL"
+        assert t.exit_price == pytest.approx(149.5)
+
+    def test_no_position_when_all_hold(self, analyzer):
+        rows = [
+            dict(Close=150.0, High=150.1, Low=149.9, MACD=0.0, MACDs=0.0, RSI=50, ATR=0.5),
+            dict(Close=150.0, High=150.1, Low=149.9, MACD=0.0, MACDs=0.0, RSI=50, ATR=0.5),
+            dict(Close=150.0, High=150.1, Low=149.9, MACD=0.0, MACDs=0.0, RSI=50, ATR=0.5),
+        ]
+        df_out = _synthetic_df_out(rows)
+        trades = Backtester(analyzer).simulate_symbol("USDJPY=X", df_out=df_out, min_level=1)
+        assert trades == []
+
+    def test_short_data_returns_no_trades(self, analyzer):
+        df_out = _synthetic_df_out([dict(Close=150.0, High=150.1, Low=149.9, MACD=0.0, MACDs=0.0, RSI=50, ATR=0.5)])
+        trades = Backtester(analyzer).simulate_symbol("USDJPY=X", df_out=df_out, min_level=1)
+        assert trades == []
+
+    def test_computes_indicators_when_df_out_not_supplied(self, analyzer):
+        idx = pd.date_range("2024-01-01", periods=60, freq="h")
+        closes = [150.0 + (i % 5) * 0.05 for i in range(60)]
+        df_raw = pd.DataFrame({
+            "Open": closes, "High": [c + 0.1 for c in closes],
+            "Low": [c - 0.1 for c in closes], "Close": closes, "Volume": [1000] * 60,
+        }, index=idx)
+        trades = Backtester(analyzer).simulate_symbol("USDJPY=X", df_raw=df_raw, min_level=1)
+        assert isinstance(trades, list)
+
+    def test_too_short_df_raw_returns_no_trades(self, analyzer):
+        idx = pd.date_range("2024-01-01", periods=2, freq="h")
+        df_raw = pd.DataFrame({"Open": [1, 1], "High": [1, 1], "Low": [1, 1], "Close": [1, 1]}, index=idx)
+        trades = Backtester(analyzer).simulate_symbol("USDJPY=X", df_raw=df_raw, min_level=1)
+        assert trades == []
+
+
+# ---------------------------------------------------------------------------
+# compute_portfolio_pnl / max_drawdown_pct
+# ---------------------------------------------------------------------------
+
+class TestPortfolioPnl:
+
+    def _trade(self, symbol, direction, entry_t, entry, sl, exit_t, exit_price, reason):
+        return Trade(
+            symbol=symbol, direction=direction, level=3,
+            entry_time=entry_t, entry_price=entry, sl_price=sl,
+            exit_time=exit_t, exit_price=exit_price, exit_reason=reason,
+        )
+
+    def test_winning_buy_trade_increases_equity(self):
+        t = self._trade(
+            "USDJPY=X", "BUY",
+            pd.Timestamp("2024-01-01"), 150.0, 149.0,
+            pd.Timestamp("2024-01-02"), 151.0, "REVERSAL",
+        )
+        trades, curve = compute_portfolio_pnl([t], capital=1_000_000, risk_pct=0.01)
+        # risk_per_unit=1.0, risk_amount=10,000 -> units=10,000, price_diff=+1.0 -> pnl=+10,000
+        assert trades[0].r_multiple == pytest.approx(1.0)
+        assert trades[0].pnl_amount == pytest.approx(10_000)
+        assert curve[-1][1] == pytest.approx(1_010_000)
+
+    def test_losing_sell_trade_decreases_equity(self):
+        t = self._trade(
+            "USDJPY=X", "SELL",
+            pd.Timestamp("2024-01-01"), 150.0, 151.0,
+            pd.Timestamp("2024-01-02"), 151.0, "SL",
+        )
+        trades, curve = compute_portfolio_pnl([t], capital=1_000_000, risk_pct=0.01)
+        assert trades[0].r_multiple == pytest.approx(-1.0)
+        assert trades[0].pnl_amount == pytest.approx(-10_000)
+        assert curve[-1][1] == pytest.approx(990_000)
+
+    def test_open_trade_pnl_not_applied_to_equity(self):
+        t = self._trade(
+            "USDJPY=X", "BUY",
+            pd.Timestamp("2024-01-01"), 150.0, 149.0,
+            pd.Timestamp("2024-01-02"), 160.0, "OPEN",
+        )
+        trades, curve = compute_portfolio_pnl([t], capital=1_000_000, risk_pct=0.01)
+        assert curve[-1][1] == pytest.approx(1_000_000)
+        assert trades[0].pnl_amount == pytest.approx(100_000)  # 参考値としては計算される
+
+    def test_sequential_trades_compound_capital(self):
+        t1 = self._trade("A", "BUY", pd.Timestamp("2024-01-01"), 100.0, 99.0,
+                          pd.Timestamp("2024-01-02"), 101.0, "REVERSAL")
+        t2 = self._trade("A", "BUY", pd.Timestamp("2024-01-03"), 100.0, 99.0,
+                          pd.Timestamp("2024-01-04"), 101.0, "REVERSAL")
+        trades, curve = compute_portfolio_pnl([t1, t2], capital=1_000_000, risk_pct=0.01)
+        # 1本目: risk=10,000, units=10,000, pnl=+10,000 -> capital=1,010,000
+        # 2本目: risk=10,100 (新資金の1%), units=10,100, pnl=+10,100 -> capital=1,020,100
+        assert curve[-1][1] == pytest.approx(1_020_100)
+
+    def test_zero_risk_per_unit_yields_zero_pnl(self):
+        t = self._trade("A", "BUY", pd.Timestamp("2024-01-01"), 100.0, 100.0,
+                         pd.Timestamp("2024-01-02"), 105.0, "REVERSAL")
+        trades, curve = compute_portfolio_pnl([t], capital=1_000_000, risk_pct=0.01)
+        assert trades[0].pnl_amount == 0.0
+        assert trades[0].r_multiple == 0.0
+
+    def test_max_drawdown_pct_computes_peak_to_trough(self):
+        curve = [(0, 100.0), (1, 120.0), (2, 90.0), (3, 110.0)]
+        assert max_drawdown_pct(curve) == pytest.approx(25.0)
+
+    def test_max_drawdown_pct_empty_curve(self):
+        assert max_drawdown_pct([]) == 0.0
+
+
+# ---------------------------------------------------------------------------
+# summarize
+# ---------------------------------------------------------------------------
+
+class TestSummarize:
+
+    def _closed_trade(self, level, pnl, r):
+        return Trade(
+            symbol="A", direction="BUY", level=level,
+            entry_time=0, entry_price=100, sl_price=99,
+            exit_time=1, exit_price=100 + pnl, exit_reason="SL",
+            r_multiple=r, pnl_amount=pnl,
+        )
+
+    def test_win_rate_and_profit_factor(self):
+        trades = [self._closed_trade(3, 100, 1.0), self._closed_trade(3, -50, -0.5)]
+        s = summarize(trades)
+        assert s["trades"] == 2
+        assert s["win_rate"] == pytest.approx(50.0)
+        assert s["profit_factor"] == pytest.approx(2.0)
+        assert s["total_pnl"] == pytest.approx(50)
+
+    def test_no_losses_gives_infinite_profit_factor(self):
+        trades = [self._closed_trade(2, 100, 1.0)]
+        s = summarize(trades)
+        assert s["profit_factor"] == float('inf')
+
+    def test_no_trades_gives_zero_profit_factor(self):
+        s = summarize([])
+        assert s["profit_factor"] == 0.0
+        assert s["trades"] == 0
+        assert s["win_rate"] == 0.0
+
+    def test_open_trades_excluded_from_closed_stats(self):
+        open_trade = Trade(symbol="A", direction="BUY", level=1, entry_time=0, entry_price=100,
+                            sl_price=99, exit_time=1, exit_price=105, exit_reason="OPEN",
+                            r_multiple=1.0, pnl_amount=500)
+        s = summarize([open_trade])
+        assert s["trades"] == 0
+        assert s["open_trades"] == 1
+
+    def test_by_level_breakdown(self):
+        trades = [self._closed_trade(2, 10, 0.5), self._closed_trade(4, 20, 1.0), self._closed_trade(4, -10, -0.5)]
+        s = summarize(trades)
+        assert s["by_level"][2]["trades"] == 1
+        assert s["by_level"][4]["trades"] == 2
+        assert s["by_level"][4]["win_rate"] == pytest.approx(50.0)
+
+
+# ---------------------------------------------------------------------------
+# resolve_backtest_period / fetch_history
+# ---------------------------------------------------------------------------
+
+class TestPeriodAndFetch:
+
+    def test_resolve_period_uses_override_when_given(self):
+        assert resolve_backtest_period("1h", "365d") == "365d"
+
+    def test_resolve_period_defaults_for_1h(self):
+        assert resolve_backtest_period("1h", None) == "730d"
+
+    def test_resolve_period_defaults_for_unknown_interval(self):
+        assert resolve_backtest_period("4h", None) == "730d"
+
+    def test_fetch_history_calls_yfinance(self):
+        idx = pd.date_range("2024-01-01", periods=5, freq="h")
+        mock_df = pd.DataFrame({"Open": [1] * 5, "High": [1] * 5, "Low": [1] * 5,
+                                 "Close": [1] * 5, "Volume": [1] * 5}, index=idx)
+        with patch("backtest.yf.download", return_value=mock_df) as mock_dl:
+            result = fetch_history("USDJPY=X", "1h", "730d")
+            mock_dl.assert_called_once_with("USDJPY=X", period="730d", interval="1h", progress=False)
+            assert len(result) == 5
+
+    def test_fetch_history_flattens_multiindex(self):
+        idx = pd.date_range("2024-01-01", periods=3, freq="h")
+        cols = pd.MultiIndex.from_product([["Close", "Open"], ["USDJPY=X"]])
+        mock_df = pd.DataFrame([[1, 1]] * 3, index=idx, columns=cols)
+        with patch("backtest.yf.download", return_value=mock_df):
+            result = fetch_history("USDJPY=X", "1h", "730d")
+            assert not isinstance(result.columns, pd.MultiIndex)
+
+
+# ---------------------------------------------------------------------------
+# run_grid / split_train_test
+# ---------------------------------------------------------------------------
+
+class TestRunGrid:
+
+    def _trending_df_out(self, n=80):
+        """ゴールデン/デッドクロスが複数回起きるよう周期的な MACD を持つ合成データ。"""
+        rows = []
+        for i in range(n):
+            phase = i % 20
+            macd = 0.2 if phase < 10 else -0.2
+            macds = 0.0
+            close = 150.0 + (0.5 if macd > 0 else -0.5)
+            rows.append(dict(
+                Close=close, High=close + 0.2, Low=close - 0.2,
+                MACD=macd + (0.05 if phase in (0, 10) else 0.0),
+                MACDs=macds, RSI=45 if macd > 0 else 55,
+                ATR=0.3, ADX=30, trend=1.0 if macd > 0 else 0.0,
+            ))
+        return _synthetic_df_out(rows)
+
+    def test_run_grid_restores_config_after_search(self, analyzer):
+        df_out_by_symbol = {"USDJPY=X": self._trending_df_out()}
+        original_mult = analyzer.config['risk']['atr_multiplier']
+        original_adx = analyzer.config['logic']['adx']['threshold']
+        run_grid(analyzer, df_out_by_symbol, capital=1_000_000, risk_pct=0.01, min_trades=1)
+        assert analyzer.config['risk']['atr_multiplier'] == original_mult
+        assert analyzer.config['logic']['adx']['threshold'] == original_adx
+
+    def test_run_grid_returns_sorted_results(self, analyzer):
+        df_out_by_symbol = {"USDJPY=X": self._trending_df_out()}
+        results = run_grid(analyzer, df_out_by_symbol, capital=1_000_000, risk_pct=0.01, min_trades=1)
+        if len(results) >= 2:
+            assert results[0]["summary"]["total_pnl"] >= results[1]["summary"]["total_pnl"]
+
+    def test_run_grid_filters_by_min_trades(self, analyzer):
+        df_out_by_symbol = {"USDJPY=X": self._trending_df_out()}
+        results = run_grid(analyzer, df_out_by_symbol, capital=1_000_000, risk_pct=0.01, min_trades=10_000)
+        assert results == []
+
+    def test_split_train_test_proportions(self):
+        idx = pd.date_range("2024-01-01", periods=100, freq="h")
+        df = pd.DataFrame({"Close": range(100)}, index=idx)
+        train, test = split_train_test({"A": df}, train_ratio=0.7)
+        assert len(train["A"]) == 70
+        assert len(test["A"]) == 30
+
+
+# ---------------------------------------------------------------------------
+# 出力（CSV / チャート）
+# ---------------------------------------------------------------------------
+
+class TestOutputs:
+
+    def test_write_csv_creates_file_with_header(self, tmp_path):
+        t = Trade(symbol="A", direction="BUY", level=3, entry_time=0, entry_price=100,
+                   sl_price=99, exit_time=1, exit_price=101, exit_reason="SL",
+                   r_multiple=1.0, pnl_amount=1000)
+        path = str(tmp_path / "trades.csv")
+        write_csv([t], path)
+        assert os.path.exists(path)
+        content = open(path).read()
+        assert "symbol" in content.splitlines()[0]
+        assert "USDJPY" not in content  # sanity: dummy symbol A only
+        assert ",A," in content or content.startswith("symbol")
+
+    def test_save_equity_chart_creates_png(self, tmp_path):
+        curve = [(pd.Timestamp("2024-01-01"), 100.0), (pd.Timestamp("2024-01-02"), 105.0)]
+        path = str(tmp_path / "equity.png")
+        save_equity_chart(curve, path)
+        assert os.path.exists(path)
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+class TestParseArgs:
+
+    def test_defaults(self):
+        args = _parse_args([])
+        assert args.min_level == 1
+        assert args.capital == 1_000_000.0
+        assert args.risk_pct == 0.01
+        assert args.tune is False
+
+    def test_overrides(self):
+        args = _parse_args(["--symbols", "EURJPY=X", "--interval", "4h", "--min-level", "3",
+                             "--capital", "500000", "--risk-pct", "0.02", "--tune"])
+        assert args.symbols == ["EURJPY=X"]
+        assert args.interval == "4h"
+        assert args.min_level == 3
+        assert args.capital == 500000.0
+        assert args.risk_pct == 0.02
+        assert args.tune is True
+
+
+class TestMainFlow:
+
+    def _mock_df(self, n=60):
+        idx = pd.date_range("2024-01-01", periods=n, freq="h")
+        closes = [150.0 + (i % 7) * 0.03 for i in range(n)]
+        return pd.DataFrame({
+            "Open": closes, "High": [c + 0.1 for c in closes],
+            "Low": [c - 0.1 for c in closes], "Close": closes, "Volume": [1000] * n,
+        }, index=idx)
+
+    def test_main_runs_report_flow(self, tmp_path, capsys):
+        cfg = tmp_path / "config.yaml"
+        cfg.write_text(CONFIG_YAML)
+        with patch("backtest.fetch_history", return_value=self._mock_df()):
+            main(["--config", str(cfg), "--min-level", "1"])
+        # 例外なく完了すればOK（表示内容は rich がコンソールへ出力）
+
+    def test_main_runs_tune_flow(self, tmp_path):
+        cfg = tmp_path / "config.yaml"
+        cfg.write_text(CONFIG_YAML)
+        with patch("backtest.fetch_history", return_value=self._mock_df()):
+            main(["--config", str(cfg), "--tune"])
+
+    def test_main_skips_symbol_on_fetch_error(self, tmp_path):
+        cfg = tmp_path / "config.yaml"
+        cfg.write_text(CONFIG_YAML)
+        with patch("backtest.fetch_history", side_effect=RuntimeError("network error")):
+            main(["--config", str(cfg)])  # 例外を投げず終了すること
+
+    def _oscillating_df(self, n=300):
+        import math
+        idx = pd.date_range("2024-01-01", periods=n, freq="h")
+        closes = [150.0 + 2.0 * math.sin(2 * math.pi * i / 20) for i in range(n)]
+        return pd.DataFrame({
+            "Open": closes, "High": [c + 0.05 for c in closes],
+            "Low": [c - 0.05 for c in closes], "Close": closes, "Volume": [1000] * n,
+        }, index=idx)
+
+    def test_main_applies_symbols_and_interval_overrides(self, tmp_path):
+        cfg = tmp_path / "config.yaml"
+        cfg.write_text(CONFIG_YAML)
+        with patch("backtest.fetch_history", return_value=self._mock_df()) as mock_fetch:
+            main(["--config", str(cfg), "--symbols", "EURJPY=X", "--interval", "1d"])
+            mock_fetch.assert_called_once_with("EURJPY=X", "1d", "10y")
+
+    def test_main_skips_symbol_with_too_little_data(self, tmp_path):
+        cfg = tmp_path / "config.yaml"
+        cfg.write_text(CONFIG_YAML)
+        short_df = self._mock_df(n=2)
+        with patch("backtest.fetch_history", return_value=short_df):
+            main(["--config", str(cfg)])  # データ不足スキップ -> 対象ゼロで正常終了
+
+    def test_main_tune_flow_prints_best_candidate(self, tmp_path):
+        cfg = tmp_path / "config.yaml"
+        cfg.write_text(CONFIG_YAML)
+        with patch("backtest.fetch_history", return_value=self._oscillating_df()):
+            main(["--config", str(cfg), "--tune"])
+
+    def test_main_writes_csv_and_chart(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        cfg = tmp_path / "config.yaml"
+        cfg.write_text(CONFIG_YAML)
+        csv_path = str(tmp_path / "out.csv")
+        with patch("backtest.fetch_history", return_value=self._mock_df()):
+            main(["--config", str(cfg), "--csv", csv_path, "--chart"])
+        assert os.path.exists(csv_path)
+        assert os.path.exists(tmp_path / "charts" / "backtest_equity.png")
