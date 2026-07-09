@@ -11,10 +11,10 @@ main.py の FXAnalyzerPro（指標計算・シグナル判定ロジック）を�
 """
 
 import argparse
-import copy
 import csv as csv_module
+import math
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from itertools import product
 
 import matplotlib
@@ -89,6 +89,120 @@ def _confirmed(df_out: pd.DataFrame) -> pd.DataFrame:
     return df_out.iloc[:-1]
 
 
+def _extract_arrays(confirmed: pd.DataFrame) -> dict:
+    """確定足 DataFrame から numpy 配列を1回だけ取り出す。
+    pandas の行単位アクセス（.iloc）は1回ごとにSeriesを生成するため非常に遅く、
+    数千〜数万本規模のバックテストや --tune のグリッドサーチではボトルネックになる。
+    配列に変換しておけばシミュレーション本体は純粋な float 演算だけで済む。"""
+    return {
+        "time":  confirmed.index.to_numpy(),
+        "close": confirmed['Close'].to_numpy(dtype=float),
+        "high":  confirmed['High'].to_numpy(dtype=float),
+        "low":   confirmed['Low'].to_numpy(dtype=float),
+        "macd":  confirmed['MACD'].to_numpy(dtype=float),
+        "macds": confirmed['MACDs'].to_numpy(dtype=float),
+        "rsi":   confirmed['RSI'].to_numpy(dtype=float),
+        "atr":   confirmed['ATR'].to_numpy(dtype=float),
+        "adx":   confirmed['ADX'].to_numpy(dtype=float),
+        "trend": confirmed['trend'].to_numpy(dtype=float),
+    }
+
+
+def _classify(prev_macd, prev_macds, curr_macd, curr_macds, curr_rsi, curr_adx, curr_trend, adx_threshold):
+    """FXAnalyzerPro.analyze_row と同一のロジックを純粋な float 演算で再実装したもの
+    （シミュレーションのホットパス高速化用）。ロジックを変更する場合は
+    main.py の analyze_row と挙動が一致するよう揃えること（tests/test_backtest.py の
+    パリティテストで検証している）。"""
+    is_gold = prev_macd < prev_macds and curr_macd > curr_macds
+    is_dead = prev_macd > prev_macds and curr_macd < curr_macds
+
+    if is_gold:
+        level = 1
+        if curr_macd < 0:
+            level = 3 if 30 <= curr_rsi <= 50 else 2
+        sig_type = "BUY"
+    elif is_dead:
+        level = 1
+        if curr_macd > 0:
+            level = 3 if 50 <= curr_rsi <= 70 else 2
+        sig_type = "SELL"
+    else:
+        return "HOLD", 0
+
+    if level == 3:
+        adx_ok = (not math.isnan(curr_adx)) and (curr_adx > adx_threshold)
+        ema_ok = (not math.isnan(curr_trend)) and (
+            (sig_type == "BUY" and curr_trend == 1) or (sig_type == "SELL" and curr_trend == 0)
+        )
+        if adx_ok and ema_ok:
+            return sig_type, 4
+
+    return sig_type, level
+
+
+def _simulate_core(symbol, arrays, mult, pct, adx_threshold, min_level=1,
+                    reversal_min_level=1, require_trend=False) -> list[Trade]:
+    """numpy 配列を直接走査するシミュレーション本体（高速パス）。"""
+    times, close, high, low = arrays["time"], arrays["close"], arrays["high"], arrays["low"]
+    macd, macds, rsi = arrays["macd"], arrays["macds"], arrays["rsi"]
+    atr, adx, trend  = arrays["atr"], arrays["adx"], arrays["trend"]
+    n = len(close)
+    if n < 2:
+        return []
+
+    trades: list[Trade] = []
+    position: Trade | None = None
+
+    for i in range(1, n):
+        sig, lv = _classify(
+            macd[i - 1], macds[i - 1], macd[i], macds[i], rsi[i], adx[i], trend[i], adx_threshold,
+        )
+
+        if position is not None:
+            hit_sl = (low[i] <= position.sl_price) if position.direction == "BUY" \
+                else (high[i] >= position.sl_price)
+            reversal = (sig != "HOLD") and (sig != position.direction) and (lv >= reversal_min_level)
+            if hit_sl:
+                position.exit_time   = times[i]
+                position.exit_price  = position.sl_price
+                position.exit_reason = "SL"
+                trades.append(position)
+                position = None
+            elif reversal:
+                position.exit_time   = times[i]
+                position.exit_price  = float(close[i])
+                position.exit_reason = "REVERSAL"
+                trades.append(position)
+                position = None
+            continue
+
+        if sig != "HOLD" and lv >= min_level:
+            if require_trend:
+                t_val = trend[i]
+                trend_ok = (not math.isnan(t_val)) and (
+                    (sig == "BUY" and t_val == 1) or (sig == "SELL" and t_val == 0)
+                )
+                if not trend_ok:
+                    continue
+            a = atr[i]
+            if not math.isnan(a) and a > 0:
+                sl = close[i] - mult * a if sig == "BUY" else close[i] + mult * a
+            else:
+                sl = close[i] * ((1 - pct) if sig == "BUY" else (1 + pct))
+            position = Trade(
+                symbol=symbol, direction=sig, level=lv,
+                entry_time=times[i], entry_price=float(close[i]), sl_price=float(sl),
+            )
+
+    if position is not None:
+        position.exit_time   = times[-1]
+        position.exit_price  = float(close[-1])
+        position.exit_reason = "OPEN"
+        trades.append(position)
+
+    return trades
+
+
 class Backtester:
 
     def __init__(self, analyzer: FXAnalyzerPro):
@@ -96,7 +210,7 @@ class Backtester:
 
     def simulate_symbol(self, symbol, df_raw=None, df_out=None, min_level=1,
                          reversal_min_level=1, require_trend=False) -> list[Trade]:
-        """1シンボル分の確定足を1本ずつ走査し、シグナル通りに売買した場合のトレード一覧を返す。
+        """1シンボル分の確定足を走査し、シグナル通りに売買した場合のトレード一覧を返す。
         PnL はまだ計算しない（compute_portfolio_pnl で口座資金をまたいで計算する）。
 
         reversal_min_level : 反対シグナルによる反転決済に必要な最低レベル。
@@ -110,65 +224,19 @@ class Backtester:
                 return []
             df_out = self.analyzer._calc_indicators(df_raw)
         confirmed = _confirmed(df_out)
-        n = len(confirmed)
-        if n < 2:
+        if len(confirmed) < 2:
             return []
 
         l_cfg = self.analyzer.config['logic']
         r_cfg = self.analyzer.config.get('risk', {})
         mult  = r_cfg.get('atr_multiplier', 2.0)
         pct   = r_cfg.get('stop_loss_pct', 0.01)
+        adx_threshold = l_cfg.get('adx', {}).get('threshold', 25)
 
-        trades: list[Trade] = []
-        position: Trade | None = None
-
-        for i in range(1, n):
-            prev, curr = confirmed.iloc[i - 1], confirmed.iloc[i]
-            sig, lv = self.analyzer.analyze_row(prev, curr, l_cfg, 'MACD', 'MACDs', 'RSI')
-
-            if position is not None:
-                hit_sl = (curr['Low'] <= position.sl_price) if position.direction == "BUY" \
-                    else (curr['High'] >= position.sl_price)
-                reversal = (sig != "HOLD") and (sig != position.direction) and (lv >= reversal_min_level)
-                if hit_sl:
-                    position.exit_time   = confirmed.index[i]
-                    position.exit_price  = position.sl_price
-                    position.exit_reason = "SL"
-                    trades.append(position)
-                    position = None
-                elif reversal:
-                    position.exit_time   = confirmed.index[i]
-                    position.exit_price  = curr['Close']
-                    position.exit_reason = "REVERSAL"
-                    trades.append(position)
-                    position = None
-                continue
-
-            if sig != "HOLD" and lv >= min_level:
-                if require_trend:
-                    trend_val = curr.get('trend', float('nan'))
-                    trend_ok = (not pd.isna(trend_val)) and (
-                        (sig == "BUY" and trend_val == 1) or (sig == "SELL" and trend_val == 0)
-                    )
-                    if not trend_ok:
-                        continue
-                atr = curr.get('ATR', float('nan'))
-                if not pd.isna(atr) and atr > 0:
-                    sl = curr['Close'] - mult * atr if sig == "BUY" else curr['Close'] + mult * atr
-                else:
-                    sl = curr['Close'] * ((1 - pct) if sig == "BUY" else (1 + pct))
-                position = Trade(
-                    symbol=symbol, direction=sig, level=lv,
-                    entry_time=confirmed.index[i], entry_price=float(curr['Close']), sl_price=float(sl),
-                )
-
-        if position is not None:
-            position.exit_time   = confirmed.index[-1]
-            position.exit_price  = float(confirmed.iloc[-1]['Close'])
-            position.exit_reason = "OPEN"
-            trades.append(position)
-
-        return trades
+        arrays = _extract_arrays(confirmed)
+        return _simulate_core(
+            symbol, arrays, mult, pct, adx_threshold, min_level, reversal_min_level, require_trend,
+        )
 
 
 def compute_portfolio_pnl(trades: list[Trade], capital: float, risk_pct: float):
@@ -342,39 +410,34 @@ MIN_TRADES_FOR_RANK      = 10
 def run_grid(analyzer, df_out_by_symbol, capital, risk_pct, min_trades=MIN_TRADES_FOR_RANK):
     """min_level / atr_multiplier / adx.threshold / reversal_min_level / require_trend の
     組み合わせをグリッドサーチする。これらは指標そのもの（MACD/RSI/EMA200/ATR/ADXの値）に
-    影響しないため、df_out（指標計算済み）を1回だけ計算して使い回せる。"""
-    bt = Backtester(analyzer)
-    original_mult = analyzer.config.get('risk', {}).get('atr_multiplier', 2.0)
-    original_adx  = analyzer.config.get('logic', {}).get('adx', {}).get('threshold', 25)
+    影響しないため、各シンボルの numpy 配列を1回だけ取り出して全組み合わせで使い回す
+    （config を書き換えず直接パラメータとして渡すため、pandas の行アクセスも発生しない）。"""
+    pct = analyzer.config.get('risk', {}).get('stop_loss_pct', 0.01)
+    arrays_by_symbol = {
+        symbol: _extract_arrays(_confirmed(df_out))
+        for symbol, df_out in df_out_by_symbol.items()
+    }
 
     results = []
-    try:
-        combos = product(
-            MIN_LEVEL_GRID, ATR_MULTIPLIER_GRID, ADX_THRESHOLD_GRID,
-            REVERSAL_MIN_LEVEL_GRID, REQUIRE_TREND_GRID,
-        )
-        for min_level, mult, adx_th, rev_lv, req_trend in combos:
-            analyzer.config.setdefault('risk', {})['atr_multiplier'] = mult
-            analyzer.config.setdefault('logic', {}).setdefault('adx', {})['threshold'] = adx_th
-
-            all_trades = []
-            for symbol, df_out in df_out_by_symbol.items():
-                all_trades += bt.simulate_symbol(
-                    symbol, df_out=df_out, min_level=min_level,
-                    reversal_min_level=rev_lv, require_trend=req_trend,
-                )
-            all_trades, curve = compute_portfolio_pnl(all_trades, capital, risk_pct)
-            summary = summarize(all_trades)
-            if summary["trades"] < min_trades:
-                continue
-            results.append({
-                "min_level": min_level, "atr_multiplier": mult, "adx_threshold": adx_th,
-                "reversal_min_level": rev_lv, "require_trend": req_trend,
-                "summary": summary, "dd_pct": max_drawdown_pct(curve),
-            })
-    finally:
-        analyzer.config['risk']['atr_multiplier'] = original_mult
-        analyzer.config['logic']['adx']['threshold'] = original_adx
+    combos = product(
+        MIN_LEVEL_GRID, ATR_MULTIPLIER_GRID, ADX_THRESHOLD_GRID,
+        REVERSAL_MIN_LEVEL_GRID, REQUIRE_TREND_GRID,
+    )
+    for min_level, mult, adx_th, rev_lv, req_trend in combos:
+        all_trades = []
+        for symbol, arrays in arrays_by_symbol.items():
+            all_trades += _simulate_core(
+                symbol, arrays, mult, pct, adx_th, min_level, rev_lv, req_trend,
+            )
+        all_trades, curve = compute_portfolio_pnl(all_trades, capital, risk_pct)
+        summary = summarize(all_trades)
+        if summary["trades"] < min_trades:
+            continue
+        results.append({
+            "min_level": min_level, "atr_multiplier": mult, "adx_threshold": adx_th,
+            "reversal_min_level": rev_lv, "require_trend": req_trend,
+            "summary": summary, "dd_pct": max_drawdown_pct(curve),
+        })
 
     results.sort(key=lambda r: r["summary"]["total_pnl"], reverse=True)
     return results

@@ -10,7 +10,9 @@ backtest.py テストスイート
   - CLI              : _parse_args / main() の主要分岐
 """
 
+import math
 import os
+import random
 
 import pandas as pd
 import pytest
@@ -20,7 +22,7 @@ from main import FXAnalyzerPro
 from backtest import (
     Backtester, Trade, compute_portfolio_pnl, summarize, max_drawdown_pct,
     resolve_backtest_period, fetch_history, run_grid, split_train_test,
-    write_csv, save_equity_chart, _parse_args, main,
+    write_csv, save_equity_chart, _parse_args, main, _classify,
 )
 
 
@@ -572,3 +574,33 @@ class TestMainFlow:
             main(["--config", str(cfg), "--csv", csv_path, "--chart"])
         assert os.path.exists(csv_path)
         assert os.path.exists(tmp_path / "charts" / "backtest_equity.png")
+
+
+# ---------------------------------------------------------------------------
+# _classify（高速パス）と analyze_row（正）のパリティ
+# ---------------------------------------------------------------------------
+
+class TestClassifyParity:
+    """_simulate_core が使う _classify() は analyze_row のロジックを float 演算で
+    再実装したもの。ランダムな入力で両者が常に同じ結果を返すことを保証する。"""
+
+    def test_matches_analyze_row_on_random_inputs(self, analyzer):
+        l_cfg = analyzer.config['logic']
+        rng = random.Random(42)
+        for _ in range(3000):
+            prev_macd  = rng.uniform(-1, 1)
+            prev_macds = rng.uniform(-1, 1)
+            curr_macd  = rng.uniform(-1, 1)
+            curr_macds = rng.uniform(-1, 1)
+            curr_rsi   = rng.uniform(0, 100)
+            curr_adx   = rng.choice([float('nan'), rng.uniform(0, 60)])
+            curr_trend = rng.choice([float('nan'), 0.0, 1.0])
+            adx_threshold = 25
+
+            prev = {"MACD": prev_macd, "MACDs": prev_macds}
+            curr = {"MACD": curr_macd, "MACDs": curr_macds, "RSI": curr_rsi,
+                    "ADX": curr_adx, "trend": curr_trend}
+            expected = analyzer.analyze_row(prev, curr, l_cfg, 'MACD', 'MACDs', 'RSI')
+            actual = _classify(prev_macd, prev_macds, curr_macd, curr_macds,
+                                curr_rsi, curr_adx, curr_trend, adx_threshold)
+            assert actual == expected, (prev, curr)
