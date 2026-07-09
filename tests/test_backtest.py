@@ -23,6 +23,7 @@ from backtest import (
     Backtester, Trade, compute_portfolio_pnl, summarize, max_drawdown_pct,
     resolve_backtest_period, fetch_history, run_grid, split_train_test,
     write_csv, save_equity_chart, _parse_args, main, _classify,
+    walk_forward, print_walk_forward_report,
 )
 
 
@@ -238,6 +239,105 @@ class TestSimulateSymbol:
         df_raw = pd.DataFrame({"Open": [1, 1], "High": [1, 1], "Low": [1, 1], "Close": [1, 1]}, index=idx)
         trades = Backtester(analyzer).simulate_symbol("USDJPY=X", df_raw=df_raw, min_level=1)
         assert trades == []
+
+
+# ---------------------------------------------------------------------------
+# Take Profit / トレーリングストップ
+# ---------------------------------------------------------------------------
+
+class TestTakeProfitAndTrailingStop:
+
+    def _buy_setup_rows(self, row2, row3):
+        return [
+            dict(Close=150.0, High=150.1, Low=149.9, MACD=-0.30, MACDs=-0.10, RSI=40, ATR=1.0),
+            dict(Close=150.0, High=150.1, Low=149.9, MACD=-0.05, MACDs=-0.10, RSI=40, ATR=1.0),  # GOLD Lv3 BUY
+            row2, row3,
+        ]
+
+    def test_take_profit_exits_at_target_price(self, analyzer):
+        rows = self._buy_setup_rows(
+            dict(Close=153.2, High=153.5, Low=149.5, MACD=-0.04, MACDs=-0.10, RSI=42, ATR=1.0),
+            dict(Close=153.3, High=153.6, Low=153.0, MACD=-0.03, MACDs=-0.10, RSI=42, ATR=1.0),  # dropped
+        )
+        df_out = _synthetic_df_out(rows)
+        trades = Backtester(analyzer).simulate_symbol(
+            "USDJPY=X", df_out=df_out, min_level=1, take_profit_r=1.5,
+        )
+        assert len(trades) == 1
+        t = trades[0]
+        assert t.tp_price == pytest.approx(153.0)   # 150 + 1.5*(150-148)
+        assert t.exit_reason == "TP"
+        assert t.exit_price == pytest.approx(153.0)
+
+    def test_sl_takes_priority_over_tp_in_same_bar(self, analyzer):
+        """同一足でSL/TPが両方ヒットしうる場合はSLを優先する（保守的な想定）。"""
+        rows = self._buy_setup_rows(
+            dict(Close=150.0, High=153.5, Low=147.5, MACD=-0.04, MACDs=-0.10, RSI=42, ATR=1.0),
+            dict(Close=150.0, High=150.1, Low=149.9, MACD=-0.03, MACDs=-0.10, RSI=42, ATR=1.0),  # dropped
+        )
+        df_out = _synthetic_df_out(rows)
+        trades = Backtester(analyzer).simulate_symbol(
+            "USDJPY=X", df_out=df_out, min_level=1, take_profit_r=1.5,
+        )
+        assert trades[0].exit_reason == "SL"
+        assert trades[0].exit_price == pytest.approx(148.0)
+
+    def test_no_take_profit_when_not_specified(self, analyzer):
+        rows = self._buy_setup_rows(
+            dict(Close=200.0, High=250.0, Low=149.5, MACD=-0.04, MACDs=-0.10, RSI=42, ATR=1.0),
+            dict(Close=200.0, High=200.1, Low=199.9, MACD=-0.03, MACDs=-0.10, RSI=42, ATR=1.0),  # dropped
+        )
+        df_out = _synthetic_df_out(rows)
+        trades = Backtester(analyzer).simulate_symbol("USDJPY=X", df_out=df_out, min_level=1)
+        assert trades[0].tp_price is None
+        assert trades[0].exit_reason == "OPEN"  # 利確ロジックなしなので大幅上昇でも保有継続
+
+    def test_trailing_stop_ratchets_up_and_exits_above_initial_sl(self, analyzer):
+        rows = self._buy_setup_rows(
+            dict(Close=154.8, High=155.0, Low=154.5, MACD=-0.04, MACDs=-0.10, RSI=42, ATR=1.0),
+            dict(Close=152.3, High=152.5, Low=152.0, MACD=-0.03, MACDs=-0.10, RSI=42, ATR=1.0),
+        )
+        rows.append(dict(Close=152.0, High=152.1, Low=151.9, MACD=-0.02, MACDs=-0.10, RSI=42, ATR=1.0))  # dropped
+        df_out = _synthetic_df_out(rows)
+        trades = Backtester(analyzer).simulate_symbol(
+            "USDJPY=X", df_out=df_out, min_level=1, trailing_stop=True,
+        )
+        assert len(trades) == 1
+        t = trades[0]
+        assert t.initial_sl_price == pytest.approx(148.0)  # 150 - 2*1.0（不変）
+        assert t.exit_reason == "SL"
+        assert t.exit_price == pytest.approx(153.0)  # 155(高値) - 2*1.0 まで切り上がったストップ
+
+    def test_trailing_stop_never_loosens(self, analyzer):
+        """一度切り上がったトレーリングストップは不利な方向には戻らない。"""
+        rows = self._buy_setup_rows(
+            dict(Close=154.8, High=155.0, Low=154.5, MACD=-0.04, MACDs=-0.10, RSI=42, ATR=1.0),
+            dict(Close=150.5, High=150.6, Low=150.4, MACD=-0.03, MACDs=-0.10, RSI=42, ATR=3.0),  # ATR急拡大
+        )
+        rows.append(dict(Close=150.4, High=150.5, Low=150.3, MACD=-0.02, MACDs=-0.10, RSI=42, ATR=3.0))
+        df_out = _synthetic_df_out(rows)
+        trades = Backtester(analyzer).simulate_symbol(
+            "USDJPY=X", df_out=df_out, min_level=1, trailing_stop=True,
+        )
+        # row3のATR=3.0だと 155-2*3=149 になり153より緩むはずだが、切り上げ後は戻らないため
+        # Low=150.4 は 153 を割り込みSLヒットする
+        assert trades[0].exit_reason == "SL"
+        assert trades[0].exit_price == pytest.approx(153.0)
+
+    def test_initial_sl_price_used_for_position_sizing_even_with_trailing(self, analyzer):
+        rows = self._buy_setup_rows(
+            dict(Close=154.8, High=155.0, Low=154.5, MACD=-0.04, MACDs=-0.10, RSI=42, ATR=1.0),
+            dict(Close=152.3, High=152.5, Low=152.0, MACD=-0.03, MACDs=-0.10, RSI=42, ATR=1.0),
+        )
+        rows.append(dict(Close=152.0, High=152.1, Low=151.9, MACD=-0.02, MACDs=-0.10, RSI=42, ATR=1.0))
+        df_out = _synthetic_df_out(rows)
+        trades = Backtester(analyzer).simulate_symbol(
+            "USDJPY=X", df_out=df_out, min_level=1, trailing_stop=True,
+        )
+        trades, curve = compute_portfolio_pnl(trades, capital=1_000_000, risk_pct=0.01)
+        # risk_per_unit は initial_sl_price(148) 基準の 2.0 のはず（trailing後のsl_price=153基準ではない）
+        # price_diff = 153-150=3.0, r_multiple = 3.0/2.0 = 1.5
+        assert trades[0].r_multiple == pytest.approx(1.5)
 
 
 # ---------------------------------------------------------------------------
@@ -457,6 +557,74 @@ class TestRunGrid:
         assert len(train["A"]) == 70
         assert len(test["A"]) == 30
 
+    def test_run_grid_results_include_tp_and_trailing_fields(self, analyzer):
+        df_out_by_symbol = {"USDJPY=X": self._trending_df_out()}
+        results = run_grid(analyzer, df_out_by_symbol, capital=1_000_000, risk_pct=0.01, min_trades=1)
+        assert results
+        assert "take_profit_r" in results[0]
+        assert "trailing_stop" in results[0]
+
+
+# ---------------------------------------------------------------------------
+# Walk-Forward 検証
+# ---------------------------------------------------------------------------
+
+class TestWalkForward:
+
+    def _trending_df_out(self, n=300):
+        rows = []
+        for i in range(n):
+            phase = i % 20
+            macd = 0.2 if phase < 10 else -0.2
+            macds = 0.0
+            close = 150.0 + (0.5 if macd > 0 else -0.5)
+            rows.append(dict(
+                Close=close, High=close + 0.2, Low=close - 0.2,
+                MACD=macd + (0.05 if phase in (0, 10) else 0.0),
+                MACDs=macds, RSI=45 if macd > 0 else 55,
+                ATR=0.3, ADX=30, trend=1.0 if macd > 0 else 0.0,
+            ))
+        return _synthetic_df_out(rows)
+
+    def test_walk_forward_returns_folds_minus_one_reports(self, analyzer):
+        df_out_by_symbol = {"USDJPY=X": self._trending_df_out()}
+        fold_reports, combined_summary, combined_curve = walk_forward(
+            analyzer, df_out_by_symbol, capital=1_000_000, risk_pct=0.01, folds=4, min_trades=1,
+        )
+        assert len(fold_reports) == 3  # folds=4 -> fold 1,2,3 (fold0相当は学習専用で含まれない)
+        assert "trades" in combined_summary
+        assert isinstance(combined_curve, list)
+
+    def test_walk_forward_fold_reports_have_params_when_data_sufficient(self, analyzer):
+        df_out_by_symbol = {"USDJPY=X": self._trending_df_out()}
+        fold_reports, _, _ = walk_forward(
+            analyzer, df_out_by_symbol, capital=1_000_000, risk_pct=0.01, folds=3, min_trades=1,
+        )
+        assert any(r["params"] is not None for r in fold_reports)
+
+    def test_walk_forward_handles_no_candidates_gracefully(self, analyzer):
+        """min_tradesが極端に大きいと候補が見つからず params=None のfoldになる。"""
+        df_out_by_symbol = {"USDJPY=X": self._trending_df_out(n=60)}
+        fold_reports, combined_summary, combined_curve = walk_forward(
+            analyzer, df_out_by_symbol, capital=1_000_000, risk_pct=0.01, folds=3, min_trades=100_000,
+        )
+        assert all(r["params"] is None for r in fold_reports)
+        assert combined_summary["trades"] == 0
+
+    def test_print_walk_forward_report_runs_without_error(self, analyzer):
+        df_out_by_symbol = {"USDJPY=X": self._trending_df_out()}
+        fold_reports, combined_summary, combined_curve = walk_forward(
+            analyzer, df_out_by_symbol, capital=1_000_000, risk_pct=0.01, folds=4, min_trades=1,
+        )
+        print_walk_forward_report(fold_reports, combined_summary, combined_curve, capital=1_000_000)
+
+    def test_print_walk_forward_report_handles_no_candidates(self, analyzer):
+        df_out_by_symbol = {"USDJPY=X": self._trending_df_out(n=60)}
+        fold_reports, combined_summary, combined_curve = walk_forward(
+            analyzer, df_out_by_symbol, capital=1_000_000, risk_pct=0.01, folds=3, min_trades=100_000,
+        )
+        print_walk_forward_report(fold_reports, combined_summary, combined_curve, capital=1_000_000)
+
 
 # ---------------------------------------------------------------------------
 # 出力（CSV / チャート）
@@ -505,6 +673,18 @@ class TestParseArgs:
         assert args.capital == 500000.0
         assert args.risk_pct == 0.02
         assert args.tune is True
+
+    def test_tp_trailing_and_walk_forward_defaults(self):
+        args = _parse_args([])
+        assert args.take_profit_r is None
+        assert args.trailing_stop is False
+        assert args.walk_forward == 0
+
+    def test_tp_trailing_and_walk_forward_overrides(self):
+        args = _parse_args(["--take-profit-r", "2.5", "--trailing-stop", "--walk-forward", "4"])
+        assert args.take_profit_r == 2.5
+        assert args.trailing_stop is True
+        assert args.walk_forward == 4
 
 
 class TestMainFlow:
@@ -574,6 +754,24 @@ class TestMainFlow:
             main(["--config", str(cfg), "--csv", csv_path, "--chart"])
         assert os.path.exists(csv_path)
         assert os.path.exists(tmp_path / "charts" / "backtest_equity.png")
+
+    def test_main_runs_with_take_profit_and_trailing_stop(self, tmp_path):
+        cfg = tmp_path / "config.yaml"
+        cfg.write_text(CONFIG_YAML)
+        with patch("backtest.fetch_history", return_value=self._oscillating_df()):
+            main(["--config", str(cfg), "--take-profit-r", "2.0", "--trailing-stop"])
+
+    def test_main_runs_walk_forward_flow(self, tmp_path):
+        cfg = tmp_path / "config.yaml"
+        cfg.write_text(CONFIG_YAML)
+        with patch("backtest.fetch_history", return_value=self._oscillating_df(n=400)):
+            main(["--config", str(cfg), "--walk-forward", "4"])
+
+    def test_main_rejects_walk_forward_below_two(self, tmp_path):
+        cfg = tmp_path / "config.yaml"
+        cfg.write_text(CONFIG_YAML)
+        with patch("backtest.fetch_history", return_value=self._mock_df()):
+            main(["--config", str(cfg), "--walk-forward", "1"])  # エラー表示して終了、例外は投げない
 
 
 # ---------------------------------------------------------------------------

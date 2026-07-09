@@ -4,10 +4,13 @@ FX-Compass Pro バックテストツール
 main.py の FXAnalyzerPro（指標計算・シグナル判定ロジック）をそのまま再利用し、
 過去データに対してシグナル通りにエントリー/エグジットした場合の損益をシミュレーションする。
 
-エグジット・ルール（README「利確ロジックは持たない」という制約を踏まえた設計）:
-  - ATR/固定%ベースの Stop Loss にヒット → SL 価格で決済
-  - 反対方向のシグナル（レベル問わず）が発生 → その足の終値で反転決済
+エグジット・ルール（README「利確ロジックは持たない」という制約を踏まえた設計。
+Stop Loss/Take Profit ともに実装は任意で、指定しない場合は元の「SL/反転決済のみ」の挙動になる）:
+  - ATR/固定%ベースの Stop Loss にヒット → SL 価格で決済（--trailing-stop 指定時はATRトレーリングに切替）
+  - 固定 R 倍率の Take Profit にヒット → TP 価格で決済（--take-profit-r 指定時のみ）
+  - 反対方向のシグナルが --reversal-min-level 以上のレベルで発生 → その足の終値で反転決済
   - 同時に1シンボルにつき最大1ポジションのみ保有（ナンピン・両建てなし）
+  - 同一足でSL/TPが同時にヒットしうる場合はSLを優先する（保守的な想定）
 """
 
 import argparse
@@ -76,12 +79,18 @@ class Trade:
     level: int
     entry_time: object
     entry_price: float
-    sl_price: float
+    sl_price: float             # 現在の(トレーリング時は移動する)ストップ価格。ヒット判定に使う
+    initial_sl_price: float = None  # エントリー時点のSL。ポジションサイジング/Rマルチプルの基準（不変）
+    tp_price: float = None      # --take-profit-r 指定時のみ設定される固定利確目標
     exit_time: object = None
     exit_price: float = None
-    exit_reason: str = None    # "SL" / "REVERSAL" / "OPEN"
+    exit_reason: str = None     # "SL" / "TP" / "REVERSAL" / "OPEN"
     r_multiple: float = None
     pnl_amount: float = None
+
+    def __post_init__(self):
+        if self.initial_sl_price is None:
+            self.initial_sl_price = self.sl_price
 
 
 def _confirmed(df_out: pd.DataFrame) -> pd.DataFrame:
@@ -141,8 +150,15 @@ def _classify(prev_macd, prev_macds, curr_macd, curr_macds, curr_rsi, curr_adx, 
 
 
 def _simulate_core(symbol, arrays, mult, pct, adx_threshold, min_level=1,
-                    reversal_min_level=1, require_trend=False) -> list[Trade]:
-    """numpy 配列を直接走査するシミュレーション本体（高速パス）。"""
+                    reversal_min_level=1, require_trend=False,
+                    take_profit_r=None, trailing_stop=False) -> list[Trade]:
+    """numpy 配列を直接走査するシミュレーション本体（高速パス）。
+
+    take_profit_r : 指定すると、SL までの値幅の take_profit_r 倍に価格が到達した時点で
+        利確する（例: 2.0 なら 2R で利確）。None なら利確ロジックなし（従来挙動）。
+    trailing_stop : True の場合、エントリー後に有利な方向へ更新した高値/安値から
+        ATR × mult だけ離した位置へ SL を追従させる（不利な方向には動かさない）。
+    """
     times, close, high, low = arrays["time"], arrays["close"], arrays["high"], arrays["low"]
     macd, macds, rsi = arrays["macd"], arrays["macds"], arrays["rsi"]
     atr, adx, trend  = arrays["atr"], arrays["adx"], arrays["trend"]
@@ -152,6 +168,7 @@ def _simulate_core(symbol, arrays, mult, pct, adx_threshold, min_level=1,
 
     trades: list[Trade] = []
     position: Trade | None = None
+    extreme_price = float('nan')  # トレーリング用: エントリー以降の最高値(BUY)/最安値(SELL)
 
     for i in range(1, n):
         sig, lv = _classify(
@@ -159,13 +176,35 @@ def _simulate_core(symbol, arrays, mult, pct, adx_threshold, min_level=1,
         )
 
         if position is not None:
+            if trailing_stop:
+                a = atr[i]
+                if position.direction == "BUY":
+                    extreme_price = max(extreme_price, high[i])
+                    if not math.isnan(a) and a > 0:
+                        position.sl_price = max(position.sl_price, extreme_price - mult * a)
+                else:
+                    extreme_price = min(extreme_price, low[i])
+                    if not math.isnan(a) and a > 0:
+                        position.sl_price = min(position.sl_price, extreme_price + mult * a)
+
             hit_sl = (low[i] <= position.sl_price) if position.direction == "BUY" \
                 else (high[i] >= position.sl_price)
+            hit_tp = position.tp_price is not None and (
+                (position.direction == "BUY" and high[i] >= position.tp_price) or
+                (position.direction == "SELL" and low[i] <= position.tp_price)
+            )
             reversal = (sig != "HOLD") and (sig != position.direction) and (lv >= reversal_min_level)
+
             if hit_sl:
                 position.exit_time   = times[i]
                 position.exit_price  = position.sl_price
                 position.exit_reason = "SL"
+                trades.append(position)
+                position = None
+            elif hit_tp:
+                position.exit_time   = times[i]
+                position.exit_price  = position.tp_price
+                position.exit_reason = "TP"
                 trades.append(position)
                 position = None
             elif reversal:
@@ -189,10 +228,17 @@ def _simulate_core(symbol, arrays, mult, pct, adx_threshold, min_level=1,
                 sl = close[i] - mult * a if sig == "BUY" else close[i] + mult * a
             else:
                 sl = close[i] * ((1 - pct) if sig == "BUY" else (1 + pct))
+            risk_per_unit = abs(close[i] - sl)
+            tp = None
+            if take_profit_r is not None and risk_per_unit > 0:
+                tp = close[i] + take_profit_r * risk_per_unit if sig == "BUY" \
+                    else close[i] - take_profit_r * risk_per_unit
             position = Trade(
                 symbol=symbol, direction=sig, level=lv,
                 entry_time=times[i], entry_price=float(close[i]), sl_price=float(sl),
+                tp_price=float(tp) if tp is not None else None,
             )
+            extreme_price = float(close[i])
 
     if position is not None:
         position.exit_time   = times[-1]
@@ -209,7 +255,8 @@ class Backtester:
         self.analyzer = analyzer
 
     def simulate_symbol(self, symbol, df_raw=None, df_out=None, min_level=1,
-                         reversal_min_level=1, require_trend=False) -> list[Trade]:
+                         reversal_min_level=1, require_trend=False,
+                         take_profit_r=None, trailing_stop=False) -> list[Trade]:
         """1シンボル分の確定足を走査し、シグナル通りに売買した場合のトレード一覧を返す。
         PnL はまだ計算しない（compute_portfolio_pnl で口座資金をまたいで計算する）。
 
@@ -218,6 +265,8 @@ class Backtester:
             大きくするほど弱い逆行シグナルでは決済されなくなり、ポジションを保持しやすくなる。
         require_trend : True の場合、Lv.4 に限らず全レベルで EMA200 方向とシグナル方向が
             一致しないとエントリーしない（トレンドフィルターを全レベルに適用する）。
+        take_profit_r : 指定すると SL までの値幅の take_profit_r 倍で利確する。
+        trailing_stop : True の場合、ATR ベースのトレーリングストップに切り替える。
         """
         if df_out is None:
             if df_raw is None or len(df_raw) < 3:
@@ -236,6 +285,7 @@ class Backtester:
         arrays = _extract_arrays(confirmed)
         return _simulate_core(
             symbol, arrays, mult, pct, adx_threshold, min_level, reversal_min_level, require_trend,
+            take_profit_r, trailing_stop,
         )
 
 
@@ -255,7 +305,9 @@ def compute_portfolio_pnl(trades: list[Trade], capital: float, risk_pct: float):
 
     for time, etype, idx in events:
         t = trades[idx]
-        risk_per_unit = abs(t.entry_price - t.sl_price)
+        # トレーリングストップで sl_price が移動していても、ポジションサイジングと
+        # Rマルチプルはエントリー時点の(不変の) initial_sl_price を基準にする。
+        risk_per_unit = abs(t.entry_price - t.initial_sl_price)
         if etype == 0:
             units_map[idx] = (equity * risk_pct / risk_per_unit) if risk_per_unit > 0 else 0.0
         else:
@@ -373,12 +425,14 @@ def write_csv(trades: list[Trade], path: str) -> None:
     with open(path, "w", newline="") as f:
         writer = csv_module.writer(f)
         writer.writerow([
-            "symbol", "direction", "level", "entry_time", "entry_price", "sl_price",
+            "symbol", "direction", "level", "entry_time", "entry_price",
+            "initial_sl_price", "sl_price", "tp_price",
             "exit_time", "exit_price", "exit_reason", "r_multiple", "pnl_amount",
         ])
         for t in trades:
             writer.writerow([
-                t.symbol, t.direction, t.level, t.entry_time, t.entry_price, t.sl_price,
+                t.symbol, t.direction, t.level, t.entry_time, t.entry_price,
+                t.initial_sl_price, t.sl_price, t.tp_price,
                 t.exit_time, t.exit_price, t.exit_reason, t.r_multiple, t.pnl_amount,
             ])
 
@@ -404,14 +458,17 @@ ATR_MULTIPLIER_GRID      = [1.5, 2.0, 2.5, 3.0]
 ADX_THRESHOLD_GRID       = [20, 25, 30]
 REVERSAL_MIN_LEVEL_GRID  = [1, 3]     # 1=どんな逆行シグナルでも即決済（従来挙動） / 3=Lv.3以上の逆行のみ決済
 REQUIRE_TREND_GRID       = [False, True]  # True=全レベルでEMA200方向とシグナル方向の一致を必須にする
+TAKE_PROFIT_R_GRID       = [None, 2.0]    # None=利確なし（従来挙動） / 2.0=2Rで利確
+TRAILING_STOP_GRID       = [False, True]  # True=ATRトレーリングストップに切り替える
 MIN_TRADES_FOR_RANK      = 10
 
 
 def run_grid(analyzer, df_out_by_symbol, capital, risk_pct, min_trades=MIN_TRADES_FOR_RANK):
-    """min_level / atr_multiplier / adx.threshold / reversal_min_level / require_trend の
-    組み合わせをグリッドサーチする。これらは指標そのもの（MACD/RSI/EMA200/ATR/ADXの値）に
-    影響しないため、各シンボルの numpy 配列を1回だけ取り出して全組み合わせで使い回す
-    （config を書き換えず直接パラメータとして渡すため、pandas の行アクセスも発生しない）。"""
+    """min_level / atr_multiplier / adx.threshold / reversal_min_level / require_trend /
+    take_profit_r / trailing_stop の組み合わせをグリッドサーチする。これらは指標そのもの
+    （MACD/RSI/EMA200/ATR/ADXの値）に影響しないため、各シンボルの numpy 配列を1回だけ
+    取り出して全組み合わせで使い回す（config を書き換えず直接パラメータとして渡すため、
+    pandas の行アクセスも発生しない）。"""
     pct = analyzer.config.get('risk', {}).get('stop_loss_pct', 0.01)
     arrays_by_symbol = {
         symbol: _extract_arrays(_confirmed(df_out))
@@ -422,12 +479,13 @@ def run_grid(analyzer, df_out_by_symbol, capital, risk_pct, min_trades=MIN_TRADE
     combos = product(
         MIN_LEVEL_GRID, ATR_MULTIPLIER_GRID, ADX_THRESHOLD_GRID,
         REVERSAL_MIN_LEVEL_GRID, REQUIRE_TREND_GRID,
+        TAKE_PROFIT_R_GRID, TRAILING_STOP_GRID,
     )
-    for min_level, mult, adx_th, rev_lv, req_trend in combos:
+    for min_level, mult, adx_th, rev_lv, req_trend, tp_r, trail in combos:
         all_trades = []
         for symbol, arrays in arrays_by_symbol.items():
             all_trades += _simulate_core(
-                symbol, arrays, mult, pct, adx_th, min_level, rev_lv, req_trend,
+                symbol, arrays, mult, pct, adx_th, min_level, rev_lv, req_trend, tp_r, trail,
             )
         all_trades, curve = compute_portfolio_pnl(all_trades, capital, risk_pct)
         summary = summarize(all_trades)
@@ -436,6 +494,7 @@ def run_grid(analyzer, df_out_by_symbol, capital, risk_pct, min_trades=MIN_TRADE
         results.append({
             "min_level": min_level, "atr_multiplier": mult, "adx_threshold": adx_th,
             "reversal_min_level": rev_lv, "require_trend": req_trend,
+            "take_profit_r": tp_r, "trailing_stop": trail,
             "summary": summary, "dd_pct": max_drawdown_pct(curve),
         })
 
@@ -452,6 +511,8 @@ def print_grid_results(results, capital, top_n=5) -> None:
     table.add_column("adx_th")
     table.add_column("rev_lv")
     table.add_column("trend")
+    table.add_column("TP(R)")
+    table.add_column("trail")
     table.add_column("Trades", justify="right")
     table.add_column("Win Rate", justify="right")
     table.add_column("Avg R", justify="right")
@@ -464,6 +525,8 @@ def print_grid_results(results, capital, top_n=5) -> None:
         table.add_row(
             str(r["min_level"]), f"{r['atr_multiplier']:.1f}", str(r["adx_threshold"]),
             str(r["reversal_min_level"]), "○" if r["require_trend"] else "—",
+            f"{r['take_profit_r']:.1f}" if r["take_profit_r"] is not None else "—",
+            "○" if r["trailing_stop"] else "—",
             str(s["trades"]), f"{s['win_rate']:.1f}%", f"{s['avg_r']:.2f}",
             f"{s['total_pnl'] / capital * 100:+.1f}%", _fmt_pf(s["profit_factor"]),
             f"{r['dd_pct']:.1f}%",
@@ -484,6 +547,108 @@ def split_train_test(df_out_by_symbol, train_ratio=0.7):
 
 
 # ------------------------------------------------------------------
+# Walk-forward 検証（複数ウィンドウ）
+# ------------------------------------------------------------------
+
+def walk_forward(analyzer, df_out_by_symbol, capital, risk_pct, folds=5,
+                  min_trades=MIN_TRADES_FOR_RANK):
+    """時系列を folds 分割し、fold k のデータは「それより前の全期間」でグリッドサーチして
+    選んだ最良パラメータのみを使い、out-of-sample で検証する（expanding window walk-forward）。
+
+    単発の train/test 分割（8.3節）は「たまたまその1回の分割で汎化したかどうか」しか
+    分からないが、walk-forward は分割点をずらしながら複数回検証するため、
+    どの時期でも安定して機能するパラメータなのか、特定の相場に適合しただけなのかを
+    より確からしく判定できる。
+
+    戻り値: (fold_reports, combined_summary, combined_curve)
+      fold_reports は各 fold の選定パラメータと out-of-sample 成績のリスト
+      （fold 1 は「それより前」のデータがないため学習専用で結果には含まれない）。
+      combined_* は fold 2 以降の out-of-sample トレードを時系列順に1つの口座で
+      連続複利計算した「実運用に最も近い」通し成績。
+    """
+    fold_bounds = {}
+    for symbol, df_out in df_out_by_symbol.items():
+        n = len(df_out)
+        fold_bounds[symbol] = [int(n * i / folds) for i in range(folds + 1)]
+
+    pct = analyzer.config.get('risk', {}).get('stop_loss_pct', 0.01)
+    fold_reports = []
+    all_oos_trades = []
+
+    for k in range(1, folds):
+        train, test = {}, {}
+        for symbol, df_out in df_out_by_symbol.items():
+            b = fold_bounds[symbol]
+            train[symbol] = df_out.iloc[:b[k]]
+            test[symbol]  = df_out.iloc[b[k]:b[k + 1]]
+
+        results = run_grid(analyzer, train, capital, risk_pct, min_trades=min_trades)
+        if not results:
+            fold_reports.append({"fold": k, "params": None, "summary": None})
+            continue
+        best = results[0]
+
+        fold_trades = []
+        for symbol, df_out in test.items():
+            arrays = _extract_arrays(_confirmed(df_out))
+            fold_trades += _simulate_core(
+                symbol, arrays, best['atr_multiplier'], pct, best['adx_threshold'],
+                best['min_level'], best['reversal_min_level'], best['require_trend'],
+                best['take_profit_r'], best['trailing_stop'],
+            )
+        all_oos_trades += fold_trades
+
+        fold_priced, _ = compute_portfolio_pnl(list(fold_trades), capital, risk_pct)
+        fold_reports.append({"fold": k, "params": best, "summary": summarize(fold_priced)})
+
+    combined_trades, combined_curve = compute_portfolio_pnl(all_oos_trades, capital, risk_pct)
+    combined_summary = summarize(combined_trades)
+    return fold_reports, combined_summary, combined_curve
+
+
+def print_walk_forward_report(fold_reports, combined_summary, combined_curve, capital) -> None:
+    console = Console()
+    table = Table(title="Walk-Forward 検証（各foldは直前までの期間で選定→未使用期間で検証）",
+                  show_header=True, header_style="bold")
+    table.add_column("Fold")
+    table.add_column("選定パラメータ（min_lv/atr/adx/rev_lv/trend/TP/trail）")
+    table.add_column("Trades", justify="right")
+    table.add_column("Win Rate", justify="right")
+    table.add_column("Return", justify="right")
+    table.add_column("PF", justify="right")
+
+    for r in fold_reports:
+        if r["params"] is None:
+            table.add_row(str(r["fold"]), "[yellow]候補なし（データ不足）[/yellow]", "—", "—", "—", "—")
+            continue
+        p = r["params"]
+        s = r["summary"]
+        tp_str = f"{p['take_profit_r']:.1f}" if p['take_profit_r'] is not None else "—"
+        trail_str = "○" if p['trailing_stop'] else "—"
+        params_str = (
+            f"{p['min_level']}/{p['atr_multiplier']:.1f}/{p['adx_threshold']}/"
+            f"{p['reversal_min_level']}/{'○' if p['require_trend'] else '—'}/{tp_str}/{trail_str}"
+        )
+        table.add_row(
+            str(r["fold"]), params_str, str(s["trades"]), f"{s['win_rate']:.1f}%",
+            f"{s['total_pnl'] / capital * 100:+.1f}%", _fmt_pf(s["profit_factor"]),
+        )
+    console.print(table)
+
+    dd = max_drawdown_pct(combined_curve)
+    console.print(
+        f"\n[bold]通し成績（fold 2以降のout-of-sampleを連続複利で結合）[/bold]: "
+        f"trades={combined_summary['trades']} win_rate={combined_summary['win_rate']:.1f}% "
+        f"return={combined_summary['total_pnl'] / capital * 100:+.1f}% "
+        f"PF={_fmt_pf(combined_summary['profit_factor'])} maxDD={dd:.1f}%"
+    )
+    console.print(
+        "[dim]foldごとに選ばれたパラメータが毎回大きく異なる、またはfoldごとの成績が"
+        "不安定な場合は、単一の固定パラメータで安定して勝てる保証はないと解釈すること。[/dim]"
+    )
+
+
+# ------------------------------------------------------------------
 # CLI
 # ------------------------------------------------------------------
 
@@ -497,12 +662,20 @@ def _parse_args(argv=None):
                          help="反対シグナルによる反転決済に必要な最低レベル（大きいほど決済されにくい）")
     parser.add_argument("--require-trend", action="store_true",
                          help="Lv.4に限らず全レベルでEMA200方向とシグナル方向の一致をエントリー条件にする")
+    parser.add_argument("--take-profit-r", type=float, default=None,
+                         help="SLまでの値幅のR倍で利確する（例: 2.0 = 2Rで利確）。省略時は利確ロジックなし")
+    parser.add_argument("--trailing-stop", action="store_true",
+                         help="固定SLの代わりにATRベースのトレーリングストップを使う")
     parser.add_argument("--capital", type=float, default=1_000_000.0, help="初期資金")
     parser.add_argument("--risk-pct", type=float, default=0.01, help="1トレードあたりの資金リスク割合（例: 0.01 = 1%%）")
     parser.add_argument("--config", default="config.yaml", help="config.yaml のパス")
     parser.add_argument("--csv", help="トレード明細の出力先 CSV パス")
     parser.add_argument("--chart", action="store_true", help="資産推移チャートを charts/ に保存する")
-    parser.add_argument("--tune", action="store_true", help="min_level / ATR倍率 / ADX閾値のグリッドサーチを実行する")
+    parser.add_argument("--tune", action="store_true",
+                         help="min_level等6パラメータのグリッドサーチを実行する（train/testの単一分割で検証）")
+    parser.add_argument("--walk-forward", type=int, default=0, metavar="FOLDS",
+                         help="時系列をFOLDS分割し、各foldをそれ以前の期間で選定した最良パラメータで"
+                              "out-of-sample検証する複数ウィンドウ検証（推奨: 4以上、--tuneより厳格）")
     return parser.parse_args(argv)
 
 
@@ -539,6 +712,17 @@ def main(argv=None):
 
     bt = Backtester(analyzer)
 
+    if args.walk_forward:
+        if args.walk_forward < 2:
+            console.print("[red]--walk-forward には2以上を指定すること。[/red]")
+            return
+        console.print(f"[dim]walk-forward検証: {args.walk_forward}分割（fold 1は学習専用）[/dim]")
+        fold_reports, combined_summary, combined_curve = walk_forward(
+            analyzer, df_out_by_symbol, args.capital, args.risk_pct, folds=args.walk_forward,
+        )
+        print_walk_forward_report(fold_reports, combined_summary, combined_curve, args.capital)
+        return
+
     if args.tune:
         # train（前半70%）だけでグリッドサーチし、test（後半30%）はパラメータ選定に一切使わない。
         # 全期間で探索してから分割すると、選定の時点で test 期間の成績を見てしまう
@@ -552,7 +736,8 @@ def main(argv=None):
             console.print(
                 f"\n[bold]最有力候補（trainのみで選定）[/bold]: min_level={best['min_level']}, "
                 f"atr_multiplier={best['atr_multiplier']}, adx_threshold={best['adx_threshold']}, "
-                f"reversal_min_level={best['reversal_min_level']}, require_trend={best['require_trend']}"
+                f"reversal_min_level={best['reversal_min_level']}, require_trend={best['require_trend']}, "
+                f"take_profit_r={best['take_profit_r']}, trailing_stop={best['trailing_stop']}"
             )
             for label, split in (("train (前半70%, 選定に使用)", train), ("test (後半30%, out-of-sample)", test)):
                 trades = []
@@ -563,6 +748,7 @@ def main(argv=None):
                         analyzer.config.get('risk', {}).get('stop_loss_pct', 0.01),
                         best['adx_threshold'], best['min_level'],
                         best['reversal_min_level'], best['require_trend'],
+                        best['take_profit_r'], best['trailing_stop'],
                     )
                 trades, curve = compute_portfolio_pnl(trades, args.capital, args.risk_pct)
                 s = summarize(trades)
@@ -572,7 +758,7 @@ def main(argv=None):
                 )
             console.print(
                 "[dim]testの成績が大きく崩れる場合は、trainの好成績が過学習（その期間特有の値動きへの適合）"
-                "である可能性が高い。[/dim]"
+                "である可能性が高い。より確からしい判定には --walk-forward の利用を推奨する。[/dim]"
             )
         return
 
@@ -582,6 +768,7 @@ def main(argv=None):
         trades = bt.simulate_symbol(
             symbol, df_out=df_out, min_level=args.min_level,
             reversal_min_level=args.reversal_min_level, require_trend=args.require_trend,
+            take_profit_r=args.take_profit_r, trailing_stop=args.trailing_stop,
         )
         all_trades += trades
 
