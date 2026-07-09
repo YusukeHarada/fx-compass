@@ -540,24 +540,29 @@ def main(argv=None):
     bt = Backtester(analyzer)
 
     if args.tune:
-        results = run_grid(analyzer, df_out_by_symbol, args.capital, args.risk_pct)
+        # train（前半70%）だけでグリッドサーチし、test（後半30%）はパラメータ選定に一切使わない。
+        # 全期間で探索してから分割すると、選定の時点で test 期間の成績を見てしまう
+        # （データリーケージ）ため、test での「検証」が out-of-sample にならなくなる。
+        train, test = split_train_test(df_out_by_symbol)
+        console.print("[dim]train（前半70%）のみでグリッドサーチし、testは選定に使わず検証専用とする[/dim]")
+        results = run_grid(analyzer, train, args.capital, args.risk_pct)
         print_grid_results(results, args.capital)
         if results:
             best = results[0]
             console.print(
-                f"\n[bold]最有力候補[/bold]: min_level={best['min_level']}, "
+                f"\n[bold]最有力候補（trainのみで選定）[/bold]: min_level={best['min_level']}, "
                 f"atr_multiplier={best['atr_multiplier']}, adx_threshold={best['adx_threshold']}, "
                 f"reversal_min_level={best['reversal_min_level']}, require_trend={best['require_trend']}"
             )
-            train, test = split_train_test(df_out_by_symbol)
-            for label, split in (("train (前半70%)", train), ("test (後半30%)", test)):
-                analyzer.config['risk']['atr_multiplier'] = best['atr_multiplier']
-                analyzer.config['logic']['adx']['threshold'] = best['adx_threshold']
+            for label, split in (("train (前半70%, 選定に使用)", train), ("test (後半30%, out-of-sample)", test)):
                 trades = []
                 for symbol, df_out in split.items():
-                    trades += bt.simulate_symbol(
-                        symbol, df_out=df_out, min_level=best['min_level'],
-                        reversal_min_level=best['reversal_min_level'], require_trend=best['require_trend'],
+                    arrays = _extract_arrays(_confirmed(df_out))
+                    trades += _simulate_core(
+                        symbol, arrays, best['atr_multiplier'],
+                        analyzer.config.get('risk', {}).get('stop_loss_pct', 0.01),
+                        best['adx_threshold'], best['min_level'],
+                        best['reversal_min_level'], best['require_trend'],
                     )
                 trades, curve = compute_portfolio_pnl(trades, args.capital, args.risk_pct)
                 s = summarize(trades)
@@ -565,6 +570,10 @@ def main(argv=None):
                     f"  [{label}] trades={s['trades']} win_rate={s['win_rate']:.1f}% "
                     f"return={s['total_pnl'] / args.capital * 100:+.1f}% PF={_fmt_pf(s['profit_factor'])}"
                 )
+            console.print(
+                "[dim]testの成績が大きく崩れる場合は、trainの好成績が過学習（その期間特有の値動きへの適合）"
+                "である可能性が高い。[/dim]"
+            )
         return
 
     all_trades = []
