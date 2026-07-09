@@ -23,6 +23,7 @@ from itertools import product
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
+import numpy as np
 import pandas as pd
 import yfinance as yf
 from rich.console import Console
@@ -66,6 +67,64 @@ def fetch_history(symbol: str, interval: str, period: str) -> pd.DataFrame:
             "Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum",
         }).dropna(subset=["Open", "High", "Low", "Close"])
     return df
+
+
+# ------------------------------------------------------------------
+# 取引コスト（スプレッド・スワップ）
+# ------------------------------------------------------------------
+#
+# ここで使う数値はブローカーの実測値ではなく、方向性（メジャー通貨は狭スプレッド、
+# TRY/MXNのような高金利エキゾチック通貨は広スプレッド＋大きいスワップ）を示すための
+# 参考値。実運用の検討には必ず自分の口座の実際のスプレッド・スワップに置き換えること。
+DEFAULT_SPREAD_PIPS = 2.0
+DEFAULT_SWAP_PER_DAY_PIPS = 0.0
+
+# config.yaml の costs セクションが無い場合に使う既定値（2026-07時点の一般的な
+# 水準感を参考にした概算。正確な値ではない）。
+_ILLUSTRATIVE_DEFAULT_COSTS = {
+    "USDJPY=X": {"spread_pips": 0.6,  "swap_buy_per_day": -0.2, "swap_sell_per_day": 0.0},
+    "EURJPY=X": {"spread_pips": 1.5,  "swap_buy_per_day": -0.3, "swap_sell_per_day": -0.2},
+    "GBPUSD=X": {"spread_pips": 1.5,  "swap_buy_per_day": -0.4, "swap_sell_per_day": -0.2},
+    "AUDJPY=X": {"spread_pips": 1.8,  "swap_buy_per_day": 0.3,  "swap_sell_per_day": -0.8},
+    "MXNJPY=X": {"spread_pips": 15.0, "swap_buy_per_day": 1.5,  "swap_sell_per_day": -3.0},
+    "TRYJPY=X": {"spread_pips": 30.0, "swap_buy_per_day": 3.0,  "swap_sell_per_day": -12.0},
+}
+
+
+def _pip_size(symbol: str) -> float:
+    """JPY建てクロス円は1pip=0.01、それ以外は1pip=0.0001（一般的なFX慣習）。"""
+    base = symbol.upper().replace("=X", "")
+    return 0.01 if base.endswith("JPY") else 0.0001
+
+
+def build_costs_by_symbol(config: dict, symbols: list) -> dict:
+    """config.yaml の costs セクション（無ければ内蔵の参考値、それも無ければ
+    DEFAULT_SPREAD_PIPS/DEFAULT_SWAP_PER_DAY_PIPS）から、シンボルごとの
+    価格換算コスト（spread_price / swap_buy_price_per_day / swap_sell_price_per_day）を組み立てる。"""
+    costs_cfg = config.get('costs', {}) or {}
+    default_cfg = costs_cfg.get('default', {})
+    result = {}
+    for symbol in symbols:
+        fallback = _ILLUSTRATIVE_DEFAULT_COSTS.get(symbol, {})
+        sym_cfg = costs_cfg.get(symbol, {})
+        spread_pips = sym_cfg.get(
+            'spread_pips', default_cfg.get('spread_pips', fallback.get('spread_pips', DEFAULT_SPREAD_PIPS))
+        )
+        swap_buy_pips = sym_cfg.get(
+            'swap_buy_per_day',
+            default_cfg.get('swap_buy_per_day', fallback.get('swap_buy_per_day', DEFAULT_SWAP_PER_DAY_PIPS)),
+        )
+        swap_sell_pips = sym_cfg.get(
+            'swap_sell_per_day',
+            default_cfg.get('swap_sell_per_day', fallback.get('swap_sell_per_day', DEFAULT_SWAP_PER_DAY_PIPS)),
+        )
+        pip = _pip_size(symbol)
+        result[symbol] = {
+            "spread_price": spread_pips * pip,
+            "swap_buy_price_per_day": swap_buy_pips * pip,
+            "swap_sell_price_per_day": swap_sell_pips * pip,
+        }
+    return result
 
 
 # ------------------------------------------------------------------
@@ -151,13 +210,18 @@ def _classify(prev_macd, prev_macds, curr_macd, curr_macds, curr_rsi, curr_adx, 
 
 def _simulate_core(symbol, arrays, mult, pct, adx_threshold, min_level=1,
                     reversal_min_level=1, require_trend=False,
-                    take_profit_r=None, trailing_stop=False) -> list[Trade]:
+                    take_profit_r=None, trailing_stop=False,
+                    disable_reversal_exit=False, max_hold_bars=None) -> list[Trade]:
     """numpy 配列を直接走査するシミュレーション本体（高速パス）。
 
     take_profit_r : 指定すると、SL までの値幅の take_profit_r 倍に価格が到達した時点で
         利確する（例: 2.0 なら 2R で利確）。None なら利確ロジックなし（従来挙動）。
     trailing_stop : True の場合、エントリー後に有利な方向へ更新した高値/安値から
         ATR × mult だけ離した位置へ SL を追従させる（不利な方向には動かさない）。
+    disable_reversal_exit : True の場合、反対シグナルによる反転決済を一切行わない
+        （SL/TP/max_hold_bars という「構造的な」条件でのみ決済する）。
+    max_hold_bars : 指定すると、エントリーから指定本数の確定足が経過してもSL/TP/反転が
+        発生しない場合に、その足の終値で時間切れ決済する（"TIME"）。
     """
     times, close, high, low = arrays["time"], arrays["close"], arrays["high"], arrays["low"]
     macd, macds, rsi = arrays["macd"], arrays["macds"], arrays["rsi"]
@@ -169,6 +233,7 @@ def _simulate_core(symbol, arrays, mult, pct, adx_threshold, min_level=1,
     trades: list[Trade] = []
     position: Trade | None = None
     extreme_price = float('nan')  # トレーリング用: エントリー以降の最高値(BUY)/最安値(SELL)
+    entry_i = -1  # max_hold_bars 用: エントリー時のループ index
 
     for i in range(1, n):
         sig, lv = _classify(
@@ -193,7 +258,9 @@ def _simulate_core(symbol, arrays, mult, pct, adx_threshold, min_level=1,
                 (position.direction == "BUY" and high[i] >= position.tp_price) or
                 (position.direction == "SELL" and low[i] <= position.tp_price)
             )
-            reversal = (sig != "HOLD") and (sig != position.direction) and (lv >= reversal_min_level)
+            hit_time = (max_hold_bars is not None) and ((i - entry_i) >= max_hold_bars)
+            reversal = (not disable_reversal_exit) and (sig != "HOLD") \
+                and (sig != position.direction) and (lv >= reversal_min_level)
 
             if hit_sl:
                 position.exit_time   = times[i]
@@ -205,6 +272,12 @@ def _simulate_core(symbol, arrays, mult, pct, adx_threshold, min_level=1,
                 position.exit_time   = times[i]
                 position.exit_price  = position.tp_price
                 position.exit_reason = "TP"
+                trades.append(position)
+                position = None
+            elif hit_time:
+                position.exit_time   = times[i]
+                position.exit_price  = float(close[i])
+                position.exit_reason = "TIME"
                 trades.append(position)
                 position = None
             elif reversal:
@@ -239,6 +312,7 @@ def _simulate_core(symbol, arrays, mult, pct, adx_threshold, min_level=1,
                 tp_price=float(tp) if tp is not None else None,
             )
             extreme_price = float(close[i])
+            entry_i = i
 
     if position is not None:
         position.exit_time   = times[-1]
@@ -256,7 +330,8 @@ class Backtester:
 
     def simulate_symbol(self, symbol, df_raw=None, df_out=None, min_level=1,
                          reversal_min_level=1, require_trend=False,
-                         take_profit_r=None, trailing_stop=False) -> list[Trade]:
+                         take_profit_r=None, trailing_stop=False,
+                         disable_reversal_exit=False, max_hold_bars=None) -> list[Trade]:
         """1シンボル分の確定足を走査し、シグナル通りに売買した場合のトレード一覧を返す。
         PnL はまだ計算しない（compute_portfolio_pnl で口座資金をまたいで計算する）。
 
@@ -267,6 +342,9 @@ class Backtester:
             一致しないとエントリーしない（トレンドフィルターを全レベルに適用する）。
         take_profit_r : 指定すると SL までの値幅の take_profit_r 倍で利確する。
         trailing_stop : True の場合、ATR ベースのトレーリングストップに切り替える。
+        disable_reversal_exit : True の場合、反対シグナルによる反転決済を行わない
+            （SL/TP/max_hold_bars のみで決済する構造的エグジット）。
+        max_hold_bars : 指定した本数の確定足を保有したら時間切れ決済する。
         """
         if df_out is None:
             if df_raw is None or len(df_raw) < 3:
@@ -285,14 +363,20 @@ class Backtester:
         arrays = _extract_arrays(confirmed)
         return _simulate_core(
             symbol, arrays, mult, pct, adx_threshold, min_level, reversal_min_level, require_trend,
-            take_profit_r, trailing_stop,
+            take_profit_r, trailing_stop, disable_reversal_exit, max_hold_bars,
         )
 
 
-def compute_portfolio_pnl(trades: list[Trade], capital: float, risk_pct: float):
+def compute_portfolio_pnl(trades: list[Trade], capital: float, risk_pct: float, costs_by_symbol: dict = None):
     """全シンボルのトレードを時系列でマージし、単一の口座資金でポジションサイジング・複利計算を行う。
     エントリー時点の資金の risk_pct 分を SL までの値幅で割ってユニット数を決め、
-    決済順に資金へ反映する（含み損益中の OPEN トレードは資金に反映しない）。"""
+    決済順に資金へ反映する（含み損益中の OPEN トレードは資金に反映しない）。
+
+    costs_by_symbol : build_costs_by_symbol() が返す辞書。指定するとラウンドトリップの
+        スプレッドと保有日数分のスワップを price_diff から差し引く（スワップは正負どちらも
+        あり得る）。None または該当シンボルが無ければコスト無視（従来挙動）。
+    """
+    costs_by_symbol = costs_by_symbol or {}
     events = []
     for idx, t in enumerate(trades):
         events.append((t.entry_time, 0, idx))
@@ -314,6 +398,19 @@ def compute_portfolio_pnl(trades: list[Trade], capital: float, risk_pct: float):
             units = units_map.get(idx, 0.0)
             price_diff = (t.exit_price - t.entry_price) if t.direction == "BUY" \
                 else (t.entry_price - t.exit_price)
+
+            costs = costs_by_symbol.get(t.symbol)
+            if costs:
+                price_diff -= costs.get("spread_price", 0.0)
+                # entry_time/exit_time は numpy.datetime64（配列経由）または pandas.Timestamp
+                # （テスト等で直接構築した場合）のどちらもあり得るため、np.timedelta64 で除算して
+                # 両方に対応する日数へ変換する。
+                days_held = max(0.0, (t.exit_time - t.entry_time) / np.timedelta64(1, 'D'))
+                swap_per_day = costs.get(
+                    "swap_buy_price_per_day" if t.direction == "BUY" else "swap_sell_price_per_day", 0.0
+                )
+                price_diff += swap_per_day * days_held
+
             t.r_multiple = (price_diff / risk_per_unit) if risk_per_unit > 0 else 0.0
             t.pnl_amount = price_diff * units
             if t.exit_reason != "OPEN":
@@ -463,12 +560,18 @@ TRAILING_STOP_GRID       = [False, True]  # True=ATRトレーリングストッ�
 MIN_TRADES_FOR_RANK      = 10
 
 
-def run_grid(analyzer, df_out_by_symbol, capital, risk_pct, min_trades=MIN_TRADES_FOR_RANK):
+def run_grid(analyzer, df_out_by_symbol, capital, risk_pct, min_trades=MIN_TRADES_FOR_RANK,
+             costs_by_symbol=None, disable_reversal_exit=False, max_hold_bars=None):
     """min_level / atr_multiplier / adx.threshold / reversal_min_level / require_trend /
     take_profit_r / trailing_stop の組み合わせをグリッドサーチする。これらは指標そのもの
     （MACD/RSI/EMA200/ATR/ADXの値）に影響しないため、各シンボルの numpy 配列を1回だけ
     取り出して全組み合わせで使い回す（config を書き換えず直接パラメータとして渡すため、
-    pandas の行アクセスも発生しない）。"""
+    pandas の行アクセスも発生しない）。
+
+    disable_reversal_exit / max_hold_bars はグリッドサーチの対象ではなく、全組み合わせに
+    共通で適用する固定値として渡す（組み合わせ数を増やして実行時間が膨らむのを避けるため）。
+    costs_by_symbol を渡すとスプレッド・スワップを考慮した損益でランキングする。
+    """
     pct = analyzer.config.get('risk', {}).get('stop_loss_pct', 0.01)
     arrays_by_symbol = {
         symbol: _extract_arrays(_confirmed(df_out))
@@ -486,8 +589,9 @@ def run_grid(analyzer, df_out_by_symbol, capital, risk_pct, min_trades=MIN_TRADE
         for symbol, arrays in arrays_by_symbol.items():
             all_trades += _simulate_core(
                 symbol, arrays, mult, pct, adx_th, min_level, rev_lv, req_trend, tp_r, trail,
+                disable_reversal_exit, max_hold_bars,
             )
-        all_trades, curve = compute_portfolio_pnl(all_trades, capital, risk_pct)
+        all_trades, curve = compute_portfolio_pnl(all_trades, capital, risk_pct, costs_by_symbol)
         summary = summarize(all_trades)
         if summary["trades"] < min_trades:
             continue
@@ -551,7 +655,8 @@ def split_train_test(df_out_by_symbol, train_ratio=0.7):
 # ------------------------------------------------------------------
 
 def walk_forward(analyzer, df_out_by_symbol, capital, risk_pct, folds=5,
-                  min_trades=MIN_TRADES_FOR_RANK):
+                  min_trades=MIN_TRADES_FOR_RANK, costs_by_symbol=None,
+                  disable_reversal_exit=False, max_hold_bars=None):
     """時系列を folds 分割し、fold k のデータは「それより前の全期間」でグリッドサーチして
     選んだ最良パラメータのみを使い、out-of-sample で検証する（expanding window walk-forward）。
 
@@ -582,7 +687,11 @@ def walk_forward(analyzer, df_out_by_symbol, capital, risk_pct, folds=5,
             train[symbol] = df_out.iloc[:b[k]]
             test[symbol]  = df_out.iloc[b[k]:b[k + 1]]
 
-        results = run_grid(analyzer, train, capital, risk_pct, min_trades=min_trades)
+        results = run_grid(
+            analyzer, train, capital, risk_pct, min_trades=min_trades,
+            costs_by_symbol=costs_by_symbol, disable_reversal_exit=disable_reversal_exit,
+            max_hold_bars=max_hold_bars,
+        )
         if not results:
             fold_reports.append({"fold": k, "params": None, "summary": None})
             continue
@@ -595,13 +704,14 @@ def walk_forward(analyzer, df_out_by_symbol, capital, risk_pct, folds=5,
                 symbol, arrays, best['atr_multiplier'], pct, best['adx_threshold'],
                 best['min_level'], best['reversal_min_level'], best['require_trend'],
                 best['take_profit_r'], best['trailing_stop'],
+                disable_reversal_exit, max_hold_bars,
             )
         all_oos_trades += fold_trades
 
-        fold_priced, _ = compute_portfolio_pnl(list(fold_trades), capital, risk_pct)
+        fold_priced, _ = compute_portfolio_pnl(list(fold_trades), capital, risk_pct, costs_by_symbol)
         fold_reports.append({"fold": k, "params": best, "summary": summarize(fold_priced)})
 
-    combined_trades, combined_curve = compute_portfolio_pnl(all_oos_trades, capital, risk_pct)
+    combined_trades, combined_curve = compute_portfolio_pnl(all_oos_trades, capital, risk_pct, costs_by_symbol)
     combined_summary = summarize(combined_trades)
     return fold_reports, combined_summary, combined_curve
 
@@ -666,6 +776,12 @@ def _parse_args(argv=None):
                          help="SLまでの値幅のR倍で利確する（例: 2.0 = 2Rで利確）。省略時は利確ロジックなし")
     parser.add_argument("--trailing-stop", action="store_true",
                          help="固定SLの代わりにATRベースのトレーリングストップを使う")
+    parser.add_argument("--disable-reversal-exit", action="store_true",
+                         help="反対シグナルによる反転決済を行わない（SL/TP/max-hold-barsのみで決済する）")
+    parser.add_argument("--max-hold-bars", type=int, default=None, metavar="N",
+                         help="エントリーからN本の確定足が経過したら時間切れ決済する（未指定なら時間切れなし）")
+    parser.add_argument("--ignore-costs", action="store_true",
+                         help="スプレッド・スワップコストを無視する（既定はconfig.yamlのcostsまたは内蔵の参考値で考慮する）")
     parser.add_argument("--capital", type=float, default=1_000_000.0, help="初期資金")
     parser.add_argument("--risk-pct", type=float, default=0.01, help="1トレードあたりの資金リスク割合（例: 0.01 = 1%%）")
     parser.add_argument("--config", default="config.yaml", help="config.yaml のパス")
@@ -712,6 +828,15 @@ def main(argv=None):
 
     bt = Backtester(analyzer)
 
+    costs_by_symbol = {} if args.ignore_costs else build_costs_by_symbol(analyzer.config, symbols)
+    if args.ignore_costs:
+        console.print("[dim]コスト考慮: OFF（--ignore-costs）[/dim]")
+    else:
+        console.print(
+            "[dim]コスト考慮: ON（config.yamlのcosts設定、無指定分は内蔵の参考値。"
+            "実際のブローカー値に置き換えて調整すること）[/dim]"
+        )
+
     if args.walk_forward:
         if args.walk_forward < 2:
             console.print("[red]--walk-forward には2以上を指定すること。[/red]")
@@ -719,6 +844,8 @@ def main(argv=None):
         console.print(f"[dim]walk-forward検証: {args.walk_forward}分割（fold 1は学習専用）[/dim]")
         fold_reports, combined_summary, combined_curve = walk_forward(
             analyzer, df_out_by_symbol, args.capital, args.risk_pct, folds=args.walk_forward,
+            costs_by_symbol=costs_by_symbol, disable_reversal_exit=args.disable_reversal_exit,
+            max_hold_bars=args.max_hold_bars,
         )
         print_walk_forward_report(fold_reports, combined_summary, combined_curve, args.capital)
         return
@@ -729,7 +856,10 @@ def main(argv=None):
         # （データリーケージ）ため、test での「検証」が out-of-sample にならなくなる。
         train, test = split_train_test(df_out_by_symbol)
         console.print("[dim]train（前半70%）のみでグリッドサーチし、testは選定に使わず検証専用とする[/dim]")
-        results = run_grid(analyzer, train, args.capital, args.risk_pct)
+        results = run_grid(
+            analyzer, train, args.capital, args.risk_pct, costs_by_symbol=costs_by_symbol,
+            disable_reversal_exit=args.disable_reversal_exit, max_hold_bars=args.max_hold_bars,
+        )
         print_grid_results(results, args.capital)
         if results:
             best = results[0]
@@ -749,8 +879,9 @@ def main(argv=None):
                         best['adx_threshold'], best['min_level'],
                         best['reversal_min_level'], best['require_trend'],
                         best['take_profit_r'], best['trailing_stop'],
+                        args.disable_reversal_exit, args.max_hold_bars,
                     )
-                trades, curve = compute_portfolio_pnl(trades, args.capital, args.risk_pct)
+                trades, curve = compute_portfolio_pnl(trades, args.capital, args.risk_pct, costs_by_symbol)
                 s = summarize(trades)
                 console.print(
                     f"  [{label}] trades={s['trades']} win_rate={s['win_rate']:.1f}% "
@@ -769,10 +900,11 @@ def main(argv=None):
             symbol, df_out=df_out, min_level=args.min_level,
             reversal_min_level=args.reversal_min_level, require_trend=args.require_trend,
             take_profit_r=args.take_profit_r, trailing_stop=args.trailing_stop,
+            disable_reversal_exit=args.disable_reversal_exit, max_hold_bars=args.max_hold_bars,
         )
         all_trades += trades
 
-    all_trades, curve = compute_portfolio_pnl(all_trades, args.capital, args.risk_pct)
+    all_trades, curve = compute_portfolio_pnl(all_trades, args.capital, args.risk_pct, costs_by_symbol)
     for symbol in df_out_by_symbol:
         per_symbol[symbol] = summarize([t for t in all_trades if t.symbol == symbol])
 

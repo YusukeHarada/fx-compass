@@ -24,6 +24,7 @@ from backtest import (
     resolve_backtest_period, fetch_history, run_grid, split_train_test,
     write_csv, save_equity_chart, _parse_args, main, _classify,
     walk_forward, print_walk_forward_report,
+    _pip_size, build_costs_by_symbol,
 )
 
 
@@ -338,6 +339,131 @@ class TestTakeProfitAndTrailingStop:
         # risk_per_unit は initial_sl_price(148) 基準の 2.0 のはず（trailing後のsl_price=153基準ではない）
         # price_diff = 153-150=3.0, r_multiple = 3.0/2.0 = 1.5
         assert trades[0].r_multiple == pytest.approx(1.5)
+
+
+# ---------------------------------------------------------------------------
+# 反転決済の無効化 / 時間切れ決済（max_hold_bars）
+# ---------------------------------------------------------------------------
+
+class TestExitRedesign:
+
+    def test_disable_reversal_exit_keeps_position_open_through_opposite_signal(self, analyzer):
+        rows = [
+            dict(Close=150.0, High=150.1, Low=149.9, MACD=-0.30, MACDs=-0.10, RSI=40, ATR=1.0),
+            dict(Close=150.0, High=150.1, Low=149.9, MACD=-0.05, MACDs=-0.10, RSI=40, ATR=1.0),  # GOLD Lv3 BUY, SL=148
+            dict(Close=149.5, High=149.6, Low=149.4, MACD=0.05,  MACDs=0.10,  RSI=60, ATR=1.0),   # DEAD Lv3（通常なら反転決済）
+            dict(Close=149.4, High=149.5, Low=149.3, MACD=0.03,  MACDs=0.10,  RSI=58, ATR=1.0),   # dropped
+        ]
+        df_out = _synthetic_df_out(rows)
+        trades = Backtester(analyzer).simulate_symbol(
+            "USDJPY=X", df_out=df_out, min_level=1, disable_reversal_exit=True,
+        )
+        assert len(trades) == 1
+        assert trades[0].exit_reason == "OPEN"  # 反転決済が無効なので保有継続
+
+    def test_reversal_exit_still_fires_when_not_disabled(self, analyzer):
+        rows = [
+            dict(Close=150.0, High=150.1, Low=149.9, MACD=-0.30, MACDs=-0.10, RSI=40, ATR=1.0),
+            dict(Close=150.0, High=150.1, Low=149.9, MACD=-0.05, MACDs=-0.10, RSI=40, ATR=1.0),
+            dict(Close=149.5, High=149.6, Low=149.4, MACD=0.05,  MACDs=0.10,  RSI=60, ATR=1.0),
+            dict(Close=149.4, High=149.5, Low=149.3, MACD=0.03,  MACDs=0.10,  RSI=58, ATR=1.0),
+        ]
+        df_out = _synthetic_df_out(rows)
+        trades = Backtester(analyzer).simulate_symbol(
+            "USDJPY=X", df_out=df_out, min_level=1, disable_reversal_exit=False,
+        )
+        assert trades[0].exit_reason == "REVERSAL"
+
+    def test_max_hold_bars_forces_time_exit(self, analyzer):
+        rows = [
+            dict(Close=150.0, High=150.1, Low=149.9, MACD=-0.30, MACDs=-0.10, RSI=40, ATR=1.0),
+            dict(Close=150.0, High=150.1, Low=149.9, MACD=-0.05, MACDs=-0.10, RSI=40, ATR=1.0),  # entry (i=1)
+            dict(Close=150.5, High=150.6, Low=150.4, MACD=-0.04, MACDs=-0.10, RSI=42, ATR=1.0),  # i=2 (経過1本)
+            dict(Close=151.0, High=151.1, Low=150.9, MACD=-0.03, MACDs=-0.10, RSI=42, ATR=1.0),  # i=3 (経過2本 -> 時間切れ)
+            dict(Close=151.1, High=151.2, Low=151.0, MACD=-0.02, MACDs=-0.10, RSI=42, ATR=1.0),  # dropped
+        ]
+        df_out = _synthetic_df_out(rows)
+        trades = Backtester(analyzer).simulate_symbol(
+            "USDJPY=X", df_out=df_out, min_level=1, max_hold_bars=2,
+        )
+        assert len(trades) == 1
+        assert trades[0].exit_reason == "TIME"
+        assert trades[0].exit_price == pytest.approx(151.0)
+
+    def test_no_max_hold_bars_holds_indefinitely(self, analyzer):
+        rows = [
+            dict(Close=150.0, High=150.1, Low=149.9, MACD=-0.30, MACDs=-0.10, RSI=40, ATR=1.0),
+            dict(Close=150.0, High=150.1, Low=149.9, MACD=-0.05, MACDs=-0.10, RSI=40, ATR=1.0),
+            dict(Close=150.5, High=150.6, Low=150.4, MACD=-0.04, MACDs=-0.10, RSI=42, ATR=1.0),
+            dict(Close=151.0, High=151.1, Low=150.9, MACD=-0.03, MACDs=-0.10, RSI=42, ATR=1.0),
+        ]
+        df_out = _synthetic_df_out(rows)
+        trades = Backtester(analyzer).simulate_symbol("USDJPY=X", df_out=df_out, min_level=1)
+        assert trades[0].exit_reason == "OPEN"
+
+
+# ---------------------------------------------------------------------------
+# 取引コスト（スプレッド・スワップ）
+# ---------------------------------------------------------------------------
+
+class TestCosts:
+
+    def test_pip_size_jpy_pair(self):
+        assert _pip_size("USDJPY=X") == 0.01
+        assert _pip_size("TRYJPY=X") == 0.01
+
+    def test_pip_size_non_jpy_pair(self):
+        assert _pip_size("GBPUSD=X") == 0.0001
+
+    def test_build_costs_uses_illustrative_defaults(self):
+        costs = build_costs_by_symbol({}, ["USDJPY=X"])
+        assert costs["USDJPY=X"]["spread_price"] == pytest.approx(0.6 * 0.01)
+
+    def test_build_costs_uses_generic_fallback_for_unknown_symbol(self):
+        costs = build_costs_by_symbol({}, ["XYZABC=X"])
+        assert costs["XYZABC=X"]["spread_price"] == pytest.approx(2.0 * 0.0001)
+
+    def test_build_costs_config_default_overrides_illustrative_table(self):
+        config = {"costs": {"default": {"spread_pips": 5.0}}}
+        costs = build_costs_by_symbol(config, ["USDJPY=X"])
+        assert costs["USDJPY=X"]["spread_price"] == pytest.approx(5.0 * 0.01)
+
+    def test_build_costs_symbol_specific_overrides_default(self):
+        config = {"costs": {"default": {"spread_pips": 5.0}, "USDJPY=X": {"spread_pips": 0.1}}}
+        costs = build_costs_by_symbol(config, ["USDJPY=X"])
+        assert costs["USDJPY=X"]["spread_price"] == pytest.approx(0.1 * 0.01)
+
+    def test_spread_reduces_pnl(self):
+        t = Trade(symbol="USDJPY=X", direction="BUY", level=3, entry_time=pd.Timestamp("2024-01-01"),
+                   entry_price=150.0, sl_price=149.0, exit_time=pd.Timestamp("2024-01-01T01:00:00"),
+                   exit_price=151.0, exit_reason="TP")
+        costs = {"USDJPY=X": {"spread_price": 0.1, "swap_buy_price_per_day": 0.0, "swap_sell_price_per_day": 0.0}}
+        no_cost, _ = compute_portfolio_pnl([t], capital=1_000_000, risk_pct=0.01)
+        with_cost, _ = compute_portfolio_pnl(
+            [Trade(**{**t.__dict__, "r_multiple": None, "pnl_amount": None})],
+            capital=1_000_000, risk_pct=0.01, costs_by_symbol=costs,
+        )
+        assert with_cost[0].pnl_amount < no_cost[0].pnl_amount
+
+    def test_swap_scales_with_days_held(self):
+        entry = pd.Timestamp("2024-01-01")
+        costs = {"USDJPY=X": {"spread_price": 0.0, "swap_buy_price_per_day": -0.05, "swap_sell_per_day": 0.0}}
+        t_1day = Trade(symbol="USDJPY=X", direction="BUY", level=3, entry_time=entry,
+                        entry_price=150.0, sl_price=149.0, exit_time=entry + pd.Timedelta(days=1),
+                        exit_price=151.0, exit_reason="TP")
+        t_3day = Trade(symbol="USDJPY=X", direction="BUY", level=3, entry_time=entry,
+                        entry_price=150.0, sl_price=149.0, exit_time=entry + pd.Timedelta(days=3),
+                        exit_price=151.0, exit_reason="TP")
+        r1, _ = compute_portfolio_pnl([t_1day], capital=1_000_000, risk_pct=0.01, costs_by_symbol=costs)
+        r3, _ = compute_portfolio_pnl([t_3day], capital=1_000_000, risk_pct=0.01, costs_by_symbol=costs)
+        assert r3[0].pnl_amount < r1[0].pnl_amount  # 保有日数が長いほどマイナススワップが積み上がる
+
+    def test_no_costs_by_symbol_is_backward_compatible(self):
+        t = Trade(symbol="USDJPY=X", direction="BUY", level=3, entry_time=pd.Timestamp("2024-01-01"),
+                   entry_price=150.0, sl_price=149.0, exit_time=pd.Timestamp("2024-01-01T01:00:00"),
+                   exit_price=151.0, exit_reason="TP")
+        trades, _ = compute_portfolio_pnl([t], capital=1_000_000, risk_pct=0.01)
+        assert trades[0].pnl_amount == pytest.approx((151.0 - 150.0) * (10_000 / 1.0))
 
 
 # ---------------------------------------------------------------------------
@@ -686,6 +812,18 @@ class TestParseArgs:
         assert args.trailing_stop is True
         assert args.walk_forward == 4
 
+    def test_exit_redesign_and_costs_defaults(self):
+        args = _parse_args([])
+        assert args.disable_reversal_exit is False
+        assert args.max_hold_bars is None
+        assert args.ignore_costs is False
+
+    def test_exit_redesign_and_costs_overrides(self):
+        args = _parse_args(["--disable-reversal-exit", "--max-hold-bars", "48", "--ignore-costs"])
+        assert args.disable_reversal_exit is True
+        assert args.max_hold_bars == 48
+        assert args.ignore_costs is True
+
 
 class TestMainFlow:
 
@@ -772,6 +910,31 @@ class TestMainFlow:
         cfg.write_text(CONFIG_YAML)
         with patch("backtest.fetch_history", return_value=self._mock_df()):
             main(["--config", str(cfg), "--walk-forward", "1"])  # エラー表示して終了、例外は投げない
+
+    def test_main_runs_with_ignore_costs(self, tmp_path):
+        cfg = tmp_path / "config.yaml"
+        cfg.write_text(CONFIG_YAML)
+        with patch("backtest.fetch_history", return_value=self._oscillating_df()):
+            main(["--config", str(cfg), "--ignore-costs"])
+
+    def test_main_runs_with_costs_enabled_by_default(self, tmp_path):
+        cfg = tmp_path / "config.yaml"
+        cfg.write_text(CONFIG_YAML)
+        with patch("backtest.fetch_history", return_value=self._oscillating_df()):
+            main(["--config", str(cfg)])
+
+    def test_main_runs_with_disable_reversal_exit_and_max_hold_bars(self, tmp_path):
+        cfg = tmp_path / "config.yaml"
+        cfg.write_text(CONFIG_YAML)
+        with patch("backtest.fetch_history", return_value=self._oscillating_df()):
+            main(["--config", str(cfg), "--disable-reversal-exit", "--max-hold-bars", "24"])
+
+    def test_main_tune_and_walk_forward_thread_exit_redesign_flags(self, tmp_path):
+        cfg = tmp_path / "config.yaml"
+        cfg.write_text(CONFIG_YAML)
+        with patch("backtest.fetch_history", return_value=self._oscillating_df(n=400)):
+            main(["--config", str(cfg), "--walk-forward", "3",
+                  "--disable-reversal-exit", "--max-hold-bars", "24", "--ignore-costs"])
 
 
 # ---------------------------------------------------------------------------
