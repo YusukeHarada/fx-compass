@@ -160,9 +160,10 @@ DISCORD_WEBHOOK_URL=<your_webhook_url> python main.py --min-level 1
 本ツールは「利確ロジックを持たない」設計（8章冒頭参照）のため、バックテストでは以下のルールで決済をシミュレートする。
 
 * **SL 決済**：エントリー時に算出した Stop Loss（ATR × `atr_multiplier`、またはフォールバックの `stop_loss_pct`）に価格が到達したら決済。
-* **反転決済**：反対方向のシグナル（レベル問わず MACD クロス）が出たら、その足の終値で決済。
+* **反転決済**：反対方向のシグナルが `--reversal-min-level` 以上のレベルで出たら、その足の終値で決済。既定値の `1` はレベルを問わず即決済する従来挙動。値を上げるほど弱い逆行では決済されにくくなる（後述の実測データではこの感度が成績に大きく影響した）。
 * **OPEN（未決済）**：データ終端まで上記どちらも発生しなかった場合、直近終値で含み損益として扱う（実現損益には含めない）。
 * 1シンボルにつき同時に保有できるポジションは1つまで（ナンピン・両建てなし）。
+* `--require-trend` を付けると、Lv.4 に限らず全レベルで EMA200 方向とシグナル方向の一致をエントリー条件にできる（Lv.1〜3 のカウンタートレンド・エントリーを除外する実験用フラグ）。
 
 #### 8.2 資金管理の前提
 
@@ -185,8 +186,14 @@ python backtest.py --capital 1000000 --risk-pct 0.01
 # トレード明細をCSV出力 / 資産推移チャートを出力
 python backtest.py --csv trades.csv --chart
 
-# min_level × ATR倍率 × ADX閾値のグリッドサーチでパラメータ調整の候補を探す
+# 反転決済の感度・トレンドフィルターを調整
+python backtest.py --reversal-min-level 3 --require-trend
+
+# min_level × ATR倍率 × ADX閾値 × 反転決済感度 × トレンドフィルターのグリッドサーチ
 python backtest.py --tune
+
+# 4時間足（yfinanceにネイティブ足がないため1h足をリサンプリング）
+python backtest.py --interval 4h
 ```
 
 `--tune` は総リターン上位の組み合わせを表示したうえで、最有力候補を前半70%（train）・後半30%（test）に分けて再検証する。train でしか勝てない組み合わせ（過学習）を見分けるための簡易チェックであり、これだけで実運用の成績を保証するものではない。
@@ -196,20 +203,34 @@ python backtest.py --tune
 | オプション | 説明 | 既定値 |
 |-----------|------|--------|
 | `--symbols SYM [SYM ...]` | 対象シンボル（config.yaml を上書き） | config.yaml の設定 |
-| `--interval` | 時間足（config.yaml を上書き） | config.yaml の設定 |
+| `--interval` | 時間足（config.yaml を上書き、`4h`は1h足からリサンプリング） | config.yaml の設定 |
 | `--period` | 取得期間（例: `730d`, `5y`）。省略時は時間足ごとの yfinance 最大値 | `1h`→`730d` 等 |
 | `--min-level {1,2,3,4}` | このレベル以上のシグナルのみ取引 | `1` |
+| `--reversal-min-level {1,2,3,4}` | 反対シグナルによる反転決済に必要な最低レベル | `1` |
+| `--require-trend` | 全レベルでEMA200方向とシグナル方向の一致をエントリー条件にする | オフ |
 | `--capital` | 初期資金 | `1000000` |
 | `--risk-pct` | 1トレードあたりの資金リスク割合 | `0.01`（1%） |
 | `--csv PATH` | トレード明細CSVの出力先 | — |
 | `--chart` | 資産推移チャートを `charts/backtest_equity.png` に保存 | オフ |
-| `--tune` | min_level / ATR倍率 / ADX閾値のグリッドサーチを実行 | オフ |
+| `--tune` | min_level / ATR倍率 / ADX閾値 / reversal_min_level / require_trend のグリッドサーチを実行 | オフ |
 
 #### 8.5 既知の限界
 
 * **合成データではなく実データでの実行が前提** — `yfinance` 経由で Yahoo Finance にアクセスできる環境（ローカル PC や GitHub Actions）で実行すること。ネットワークが制限された環境（一部のサンドボックス実行環境など）では実データを取得できない。
 * **`logic.rsi.buy_threshold` / `sell_threshold` は現状シグナル判定に使われていない** — `analyze_row` の Lv.3 判定は `30 ≦ RSI ≦ 50`（BUY）/`50 ≦ RSI ≦ 70`（SELL）を直接コード内に固定しており、config の値はチャート描画のみに使われる。RSI 閾値をチューニングしたい場合はコード側の定数を変更する必要がある。
-* **`--tune` は3パラメータのみを対象とする** — `min_level` / `atr_multiplier` / `adx.threshold` は指標の再計算が不要なため高速に探索できるが、MACD/RSI/ADXの期間パラメータ自体は対象外（変更すると指標の再計算が必要なため）。
+* **`--tune` は5パラメータのみを対象とする** — `min_level` / `atr_multiplier` / `adx.threshold` / `reversal_min_level` / `require_trend` は指標の再計算が不要なため高速に探索できるが、MACD/RSI/ADXの期間パラメータ自体は対象外（変更すると指標の再計算が必要なため）。
+* **スプレッド・スワップ・スリッページ未考慮**（8.2節）のため、取引回数が多い設定（例: `min_level=1`）ほど実運用の成績は本ツールの試算より悪化しやすい。
+
+#### 8.6 実データでの検証結果からの考察（2026-07時点）
+
+`USDJPY=X / AUDJPY=X / MXNJPY=X / TRYJPY=X / EURJPY=X / GBPUSD=X`、1h足・730日分での実測では、既定設定（`min_level=1`, `atr_multiplier=2.0`, `adx.threshold=25`, 反転決済は常時有効）で初期資金100万円が約9.1万円まで減少（リターン -90.9%、最大ドローダウン92.9%、総トレード数4,623件）した。`--tune` のグリッドサーチでも黒字化する組み合わせは見つからず、最良候補（`min_level=4`, `atr_multiplier=3.0`, `adx_threshold=30`）でも train -47.6% / test -22.6%〜-32.2%という結果だった。
+
+レベル別内訳を見ると、最も厳格なはずの Lv.4（EMA200トレンド一致 + ADX>25）が平均R -0.18 と全レベル中最も悪く、Lv.1〜3 より劣化していた。「反対シグナルが1本でも出たら即決済」というエグジット・ルールが、Lv.4 が本来得意とするはずの強いトレンド相場で、トレンド継続中の小さな逆行ブレによりポジションを早期に刈り取ってしまっていることが主因と考えられる。この仮説を検証するために `--reversal-min-level` と `--require-trend` を追加した。優先して試す価値がある方向性：
+
+1. `--reversal-min-level 3` 以上でトレンド追随中の早期決済を抑える
+2. `--require-trend` で Lv.1〜3 のカウンタートレンド・エントリーを除外する
+3. `--interval 4h` や `1d` でノイズによるダマシ・過剰トレードを減らす
+4. TRYJPY=X のような構造的に一方向へ推移しやすい通貨ペアを対象から外す、または個別に検証する
 
 ---
 

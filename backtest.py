@@ -52,10 +52,16 @@ def resolve_backtest_period(interval: str, period_override: str | None) -> str:
 
 
 def fetch_history(symbol: str, interval: str, period: str) -> pd.DataFrame:
-    """yfinance から OHLC 履歴を取得する（バックテスト専用、live の fetch_data とは period が異なる）。"""
-    df = yf.download(symbol, period=period, interval=interval, progress=False)
+    """yfinance から OHLC 履歴を取得する（バックテスト専用、live の fetch_data とは period が異なる）。
+    "4h" は yfinance がネイティブに対応していないため、1h 足を取得してリサンプリングする。"""
+    yf_interval = "1h" if interval == "4h" else interval
+    df = yf.download(symbol, period=period, interval=yf_interval, progress=False)
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = df.columns.get_level_values(0)
+    if interval == "4h" and not df.empty:
+        df = df.resample("4h").agg({
+            "Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum",
+        }).dropna(subset=["Open", "High", "Low", "Close"])
     return df
 
 
@@ -88,9 +94,17 @@ class Backtester:
     def __init__(self, analyzer: FXAnalyzerPro):
         self.analyzer = analyzer
 
-    def simulate_symbol(self, symbol, df_raw=None, df_out=None, min_level=1) -> list[Trade]:
+    def simulate_symbol(self, symbol, df_raw=None, df_out=None, min_level=1,
+                         reversal_min_level=1, require_trend=False) -> list[Trade]:
         """1シンボル分の確定足を1本ずつ走査し、シグナル通りに売買した場合のトレード一覧を返す。
-        PnL はまだ計算しない（compute_portfolio_pnl で口座資金をまたいで計算する）。"""
+        PnL はまだ計算しない（compute_portfolio_pnl で口座資金をまたいで計算する）。
+
+        reversal_min_level : 反対シグナルによる反転決済に必要な最低レベル。
+            既定の 1 は「レベルを問わずクロスが出たら即決済」（従来挙動）。
+            大きくするほど弱い逆行シグナルでは決済されなくなり、ポジションを保持しやすくなる。
+        require_trend : True の場合、Lv.4 に限らず全レベルで EMA200 方向とシグナル方向が
+            一致しないとエントリーしない（トレンドフィルターを全レベルに適用する）。
+        """
         if df_out is None:
             if df_raw is None or len(df_raw) < 3:
                 return []
@@ -115,7 +129,7 @@ class Backtester:
             if position is not None:
                 hit_sl = (curr['Low'] <= position.sl_price) if position.direction == "BUY" \
                     else (curr['High'] >= position.sl_price)
-                reversal = (sig != "HOLD") and (sig != position.direction)
+                reversal = (sig != "HOLD") and (sig != position.direction) and (lv >= reversal_min_level)
                 if hit_sl:
                     position.exit_time   = confirmed.index[i]
                     position.exit_price  = position.sl_price
@@ -131,6 +145,13 @@ class Backtester:
                 continue
 
             if sig != "HOLD" and lv >= min_level:
+                if require_trend:
+                    trend_val = curr.get('trend', float('nan'))
+                    trend_ok = (not pd.isna(trend_val)) and (
+                        (sig == "BUY" and trend_val == 1) or (sig == "SELL" and trend_val == 0)
+                    )
+                    if not trend_ok:
+                        continue
                 atr = curr.get('ATR', float('nan'))
                 if not pd.isna(atr) and atr > 0:
                     sl = curr['Close'] - mult * atr if sig == "BUY" else curr['Close'] + mult * atr
@@ -310,35 +331,45 @@ def save_equity_chart(curve, path: str) -> None:
 # チューニング（グリッドサーチ）
 # ------------------------------------------------------------------
 
-MIN_LEVEL_GRID       = [1, 2, 3, 4]
-ATR_MULTIPLIER_GRID  = [1.5, 2.0, 2.5, 3.0]
-ADX_THRESHOLD_GRID   = [20, 25, 30]
-MIN_TRADES_FOR_RANK  = 10
+MIN_LEVEL_GRID           = [1, 2, 3, 4]
+ATR_MULTIPLIER_GRID      = [1.5, 2.0, 2.5, 3.0]
+ADX_THRESHOLD_GRID       = [20, 25, 30]
+REVERSAL_MIN_LEVEL_GRID  = [1, 3]     # 1=どんな逆行シグナルでも即決済（従来挙動） / 3=Lv.3以上の逆行のみ決済
+REQUIRE_TREND_GRID       = [False, True]  # True=全レベルでEMA200方向とシグナル方向の一致を必須にする
+MIN_TRADES_FOR_RANK      = 10
 
 
 def run_grid(analyzer, df_out_by_symbol, capital, risk_pct, min_trades=MIN_TRADES_FOR_RANK):
-    """min_level / atr_multiplier / adx.threshold の組み合わせをグリッドサーチする。
-    これら3パラメータは指標そのもの（MACD/RSI/EMA200/ATR/ADXの値）に影響しないため、
-    df_out（指標計算済み）を1回だけ計算して使い回せる。"""
+    """min_level / atr_multiplier / adx.threshold / reversal_min_level / require_trend の
+    組み合わせをグリッドサーチする。これらは指標そのもの（MACD/RSI/EMA200/ATR/ADXの値）に
+    影響しないため、df_out（指標計算済み）を1回だけ計算して使い回せる。"""
     bt = Backtester(analyzer)
     original_mult = analyzer.config.get('risk', {}).get('atr_multiplier', 2.0)
     original_adx  = analyzer.config.get('logic', {}).get('adx', {}).get('threshold', 25)
 
     results = []
     try:
-        for min_level, mult, adx_th in product(MIN_LEVEL_GRID, ATR_MULTIPLIER_GRID, ADX_THRESHOLD_GRID):
+        combos = product(
+            MIN_LEVEL_GRID, ATR_MULTIPLIER_GRID, ADX_THRESHOLD_GRID,
+            REVERSAL_MIN_LEVEL_GRID, REQUIRE_TREND_GRID,
+        )
+        for min_level, mult, adx_th, rev_lv, req_trend in combos:
             analyzer.config.setdefault('risk', {})['atr_multiplier'] = mult
             analyzer.config.setdefault('logic', {}).setdefault('adx', {})['threshold'] = adx_th
 
             all_trades = []
             for symbol, df_out in df_out_by_symbol.items():
-                all_trades += bt.simulate_symbol(symbol, df_out=df_out, min_level=min_level)
+                all_trades += bt.simulate_symbol(
+                    symbol, df_out=df_out, min_level=min_level,
+                    reversal_min_level=rev_lv, require_trend=req_trend,
+                )
             all_trades, curve = compute_portfolio_pnl(all_trades, capital, risk_pct)
             summary = summarize(all_trades)
             if summary["trades"] < min_trades:
                 continue
             results.append({
                 "min_level": min_level, "atr_multiplier": mult, "adx_threshold": adx_th,
+                "reversal_min_level": rev_lv, "require_trend": req_trend,
                 "summary": summary, "dd_pct": max_drawdown_pct(curve),
             })
     finally:
@@ -353,9 +384,11 @@ def print_grid_results(results, capital, top_n=5) -> None:
     console = Console()
     table = Table(title=f"チューニング候補 Top {top_n}（総トレード数 {MIN_TRADES_FOR_RANK} 件未満は除外）",
                   show_header=True, header_style="bold")
-    table.add_column("min_level")
+    table.add_column("min_lv")
     table.add_column("atr_mult")
     table.add_column("adx_th")
+    table.add_column("rev_lv")
+    table.add_column("trend")
     table.add_column("Trades", justify="right")
     table.add_column("Win Rate", justify="right")
     table.add_column("Avg R", justify="right")
@@ -367,6 +400,7 @@ def print_grid_results(results, capital, top_n=5) -> None:
         s = r["summary"]
         table.add_row(
             str(r["min_level"]), f"{r['atr_multiplier']:.1f}", str(r["adx_threshold"]),
+            str(r["reversal_min_level"]), "○" if r["require_trend"] else "—",
             str(s["trades"]), f"{s['win_rate']:.1f}%", f"{s['avg_r']:.2f}",
             f"{s['total_pnl'] / capital * 100:+.1f}%", _fmt_pf(s["profit_factor"]),
             f"{r['dd_pct']:.1f}%",
@@ -396,6 +430,10 @@ def _parse_args(argv=None):
     parser.add_argument("--interval", choices=["1m", "5m", "15m", "1h", "4h", "1d"], help="時間足（config.yaml を上書き）")
     parser.add_argument("--period", help="取得期間（例: 730d, 5y）。省略時は時間足に応じた最大値")
     parser.add_argument("--min-level", type=int, choices=[1, 2, 3, 4], default=1, help="このレベル以上のシグナルのみ取引")
+    parser.add_argument("--reversal-min-level", type=int, choices=[1, 2, 3, 4], default=1,
+                         help="反対シグナルによる反転決済に必要な最低レベル（大きいほど決済されにくい）")
+    parser.add_argument("--require-trend", action="store_true",
+                         help="Lv.4に限らず全レベルでEMA200方向とシグナル方向の一致をエントリー条件にする")
     parser.add_argument("--capital", type=float, default=1_000_000.0, help="初期資金")
     parser.add_argument("--risk-pct", type=float, default=0.01, help="1トレードあたりの資金リスク割合（例: 0.01 = 1%%）")
     parser.add_argument("--config", default="config.yaml", help="config.yaml のパス")
@@ -445,7 +483,8 @@ def main(argv=None):
             best = results[0]
             console.print(
                 f"\n[bold]最有力候補[/bold]: min_level={best['min_level']}, "
-                f"atr_multiplier={best['atr_multiplier']}, adx_threshold={best['adx_threshold']}"
+                f"atr_multiplier={best['atr_multiplier']}, adx_threshold={best['adx_threshold']}, "
+                f"reversal_min_level={best['reversal_min_level']}, require_trend={best['require_trend']}"
             )
             train, test = split_train_test(df_out_by_symbol)
             for label, split in (("train (前半70%)", train), ("test (後半30%)", test)):
@@ -453,7 +492,10 @@ def main(argv=None):
                 analyzer.config['logic']['adx']['threshold'] = best['adx_threshold']
                 trades = []
                 for symbol, df_out in split.items():
-                    trades += bt.simulate_symbol(symbol, df_out=df_out, min_level=best['min_level'])
+                    trades += bt.simulate_symbol(
+                        symbol, df_out=df_out, min_level=best['min_level'],
+                        reversal_min_level=best['reversal_min_level'], require_trend=best['require_trend'],
+                    )
                 trades, curve = compute_portfolio_pnl(trades, args.capital, args.risk_pct)
                 s = summarize(trades)
                 console.print(
@@ -465,7 +507,10 @@ def main(argv=None):
     all_trades = []
     per_symbol = {}
     for symbol, df_out in df_out_by_symbol.items():
-        trades = bt.simulate_symbol(symbol, df_out=df_out, min_level=args.min_level)
+        trades = bt.simulate_symbol(
+            symbol, df_out=df_out, min_level=args.min_level,
+            reversal_min_level=args.reversal_min_level, require_trend=args.require_trend,
+        )
         all_trades += trades
 
     all_trades, curve = compute_portfolio_pnl(all_trades, args.capital, args.risk_pct)

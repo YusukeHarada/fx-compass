@@ -164,6 +164,58 @@ class TestSimulateSymbol:
         trades = Backtester(analyzer).simulate_symbol("USDJPY=X", df_out=df_out, min_level=1)
         assert trades == []
 
+    def test_reversal_min_level_suppresses_weak_opposite_signal(self, analyzer):
+        """反対シグナルがLv.1(RSIが30-50/50-70範囲外)の場合、reversal_min_level=3では決済されない。"""
+        rows = [
+            dict(Close=150.0, High=150.1, Low=149.9, MACD=-0.30, MACDs=-0.10, RSI=40, ATR=1.0),
+            dict(Close=150.0, High=150.1, Low=149.9, MACD=-0.05, MACDs=-0.10, RSI=40, ATR=1.0),  # GOLD Lv3 BUY, SL=148.0
+            dict(Close=149.5, High=149.6, Low=149.4, MACD=0.05,  MACDs=0.10,  RSI=80, ATR=1.0),   # DEAD だがRSI80->Lv2止まり
+            dict(Close=149.4, High=149.5, Low=149.3, MACD=0.03,  MACDs=0.10,  RSI=78, ATR=1.0),   # dropped
+        ]
+        df_out = _synthetic_df_out(rows)
+        trades = Backtester(analyzer).simulate_symbol(
+            "USDJPY=X", df_out=df_out, min_level=1, reversal_min_level=3,
+        )
+        assert len(trades) == 1
+        assert trades[0].exit_reason == "OPEN"  # Lv2の反対シグナルでは決済されず持ち越し
+
+    def test_reversal_min_level_default_still_exits_on_any_level(self, analyzer):
+        rows = [
+            dict(Close=150.0, High=150.1, Low=149.9, MACD=-0.30, MACDs=-0.10, RSI=40, ATR=1.0),
+            dict(Close=150.0, High=150.1, Low=149.9, MACD=-0.05, MACDs=-0.10, RSI=40, ATR=1.0),
+            dict(Close=149.5, High=149.6, Low=149.4, MACD=0.05,  MACDs=0.10,  RSI=80, ATR=1.0),  # DEAD Lv2
+            dict(Close=149.4, High=149.5, Low=149.3, MACD=0.03,  MACDs=0.10,  RSI=78, ATR=1.0),  # dropped(forming)
+        ]
+        df_out = _synthetic_df_out(rows)
+        trades = Backtester(analyzer).simulate_symbol(
+            "USDJPY=X", df_out=df_out, min_level=1, reversal_min_level=1,
+        )
+        assert trades[0].exit_reason == "REVERSAL"
+
+    def test_require_trend_blocks_counter_trend_entry(self, analyzer):
+        rows = [
+            dict(Close=150.0, High=150.1, Low=149.9, MACD=-0.30, MACDs=-0.10, RSI=40, ATR=0.5, trend=0.0),
+            dict(Close=150.0, High=150.1, Low=149.9, MACD=-0.05, MACDs=-0.10, RSI=40, ATR=0.5, trend=0.0),  # GOLD BUYだがtrend=0(下降)
+            dict(Close=150.1, High=150.2, Low=150.0, MACD=-0.04, MACDs=-0.10, RSI=41, ATR=0.5, trend=0.0),  # dropped(forming)
+        ]
+        df_out = _synthetic_df_out(rows)
+        trades = Backtester(analyzer).simulate_symbol(
+            "USDJPY=X", df_out=df_out, min_level=1, require_trend=True,
+        )
+        assert trades == []
+
+    def test_require_trend_allows_aligned_entry(self, analyzer):
+        rows = [
+            dict(Close=150.0, High=150.1, Low=149.9, MACD=-0.30, MACDs=-0.10, RSI=40, ATR=0.5, trend=1.0),
+            dict(Close=150.0, High=150.1, Low=149.9, MACD=-0.05, MACDs=-0.10, RSI=40, ATR=0.5, trend=1.0),  # GOLD BUY, trend=1(上昇)一致
+            dict(Close=150.1, High=150.2, Low=150.0, MACD=-0.04, MACDs=-0.10, RSI=41, ATR=0.5, trend=1.0),  # dropped(forming)
+        ]
+        df_out = _synthetic_df_out(rows)
+        trades = Backtester(analyzer).simulate_symbol(
+            "USDJPY=X", df_out=df_out, min_level=1, require_trend=True,
+        )
+        assert len(trades) == 1
+
     def test_short_data_returns_no_trades(self, analyzer):
         df_out = _synthetic_df_out([dict(Close=150.0, High=150.1, Low=149.9, MACD=0.0, MACDs=0.0, RSI=50, ATR=0.5)])
         trades = Backtester(analyzer).simulate_symbol("USDJPY=X", df_out=df_out, min_level=1)
@@ -329,6 +381,22 @@ class TestPeriodAndFetch:
             result = fetch_history("USDJPY=X", "1h", "730d")
             mock_dl.assert_called_once_with("USDJPY=X", period="730d", interval="1h", progress=False)
             assert len(result) == 5
+
+    def test_fetch_history_resamples_4h_from_1h(self):
+        idx = pd.date_range("2024-01-01", periods=8, freq="h")
+        closes = [100, 101, 102, 103, 104, 105, 106, 107]
+        mock_df = pd.DataFrame({
+            "Open": closes, "High": [c + 1 for c in closes], "Low": [c - 1 for c in closes],
+            "Close": closes, "Volume": [10] * 8,
+        }, index=idx)
+        with patch("backtest.yf.download", return_value=mock_df) as mock_dl:
+            result = fetch_history("USDJPY=X", "4h", "730d")
+            mock_dl.assert_called_once_with("USDJPY=X", period="730d", interval="1h", progress=False)
+            assert len(result) == 2
+            assert result.iloc[0]["Open"] == 100
+            assert result.iloc[0]["Close"] == 103
+            assert result.iloc[0]["High"] == 104
+            assert result.iloc[0]["Low"] == 99
 
     def test_fetch_history_flattens_multiindex(self):
         idx = pd.date_range("2024-01-01", periods=3, freq="h")
